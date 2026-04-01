@@ -426,7 +426,8 @@ impl Encoder {
             } else if item.category == Category::Gainmap {
                 &self.gainmap_image_metadata
             } else {
-                match self.final_recipe.unwrap() {
+                let final_recipe = self.final_recipe.unwrap();
+                match final_recipe {
                     Recipe::Auto => unreachable!(),
                     Recipe::None => &self.image_metadata,
                     Recipe::BitDepthExtension8b8b => {

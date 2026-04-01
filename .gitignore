@@ -14,11 +14,10 @@
 /sys/avm-sys/avm
 /sys/avm-sys/avm.rs
 /sys/dav1d-sys/dav1d
-/sys/libjxl-sys/CMake*
+/sys/libgav1-sys/libgav1
 /sys/libjxl-sys/libjxl
 /sys/libjxl-sys/libjxl.rs
-/sys/libpng-sys/libpng
-/sys/libpng-sys/zlib
+/sys/libjxl-sys/CMake*
 /sys/libsharpyuv-sys/libwebp
 /sys/libyuv-sys/libyuv
 /sys/ndk-sys/src/bindings.rs
