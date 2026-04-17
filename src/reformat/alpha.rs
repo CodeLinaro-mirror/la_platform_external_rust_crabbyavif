@@ -20,6 +20,7 @@ use super::rgb;
 use crate::image::Plane;
 use crate::internal_utils::*;
 use crate::reformat::rgb::Format;
+use crate::utils::pixels::Pixels;
 use crate::*;
 
 fn premultiply_u8(pixel: u8, alpha: u8) -> u8 {
@@ -248,7 +249,7 @@ impl rgb::Image {
             if image.depth > 8 {
                 for y in 0..self.height {
                     let dst_row = self.row16_mut(y)?;
-                    let src_row = image.row16_exact(Plane::A, y)?;
+                    let src_row = image.row16(Plane::A, y)?;
                     for x in 0..width {
                         let alpha_pixel = (src_row[x]) >> (image.depth - 2);
                         let index = alpha_index_in_rgba_1010102!(x);
@@ -258,7 +259,7 @@ impl rgb::Image {
             } else {
                 for y in 0..self.height {
                     let dst_row = self.row16_mut(y)?;
-                    let src_row = image.row_exact(Plane::A, y)?;
+                    let src_row = image.row(Plane::A, y)?;
                     for x in 0..width {
                         let alpha_pixel = ((src_row[x]) >> 6) as u16;
                         let index = alpha_index_in_rgba_1010102!(x);
@@ -274,7 +275,7 @@ impl rgb::Image {
             if self.depth > 8 {
                 for y in 0..self.height {
                     let dst_row = self.row16_mut(y)?;
-                    let src_row = image.row16_exact(Plane::A, y)?;
+                    let src_row = image.row16(Plane::A, y)?;
                     for x in 0..width {
                         dst_row[(x * channel_count) + dst_alpha_offset] = src_row[x];
                     }
@@ -283,7 +284,7 @@ impl rgb::Image {
             }
             for y in 0..self.height {
                 let dst_row = self.row_mut(y)?;
-                let src_row = image.row_exact(Plane::A, y)?;
+                let src_row = image.row(Plane::A, y)?;
                 for x in 0..width {
                     dst_row[(x * channel_count) + dst_alpha_offset] = src_row[x];
                 }
@@ -296,7 +297,7 @@ impl rgb::Image {
                 // u16 to u16 depth rescaling.
                 for y in 0..self.height {
                     let dst_row = self.row16_mut(y)?;
-                    let src_row = image.row16_exact(Plane::A, y)?;
+                    let src_row = image.row16(Plane::A, y)?;
                     for x in 0..width {
                         dst_row[(x * channel_count) + dst_alpha_offset] = Self::rescale_alpha_value(
                             src_row[x],
@@ -310,7 +311,7 @@ impl rgb::Image {
             // u16 to u8 depth rescaling.
             for y in 0..self.height {
                 let dst_row = self.row_mut(y)?;
-                let src_row = image.row16_exact(Plane::A, y)?;
+                let src_row = image.row16(Plane::A, y)?;
                 for x in 0..width {
                     dst_row[(x * channel_count) + dst_alpha_offset] =
                         Self::rescale_alpha_value(src_row[x], image.max_channel_f(), max_channel)
@@ -322,7 +323,7 @@ impl rgb::Image {
         // u8 to u16 depth rescaling.
         for y in 0..self.height {
             let dst_row = self.row16_mut(y)?;
-            let src_row = image.row_exact(Plane::A, y)?;
+            let src_row = image.row(Plane::A, y)?;
             for x in 0..width {
                 dst_row[(x * channel_count) + dst_alpha_offset] = Self::rescale_alpha_value(
                     src_row[x] as u16,
@@ -337,58 +338,54 @@ impl rgb::Image {
 
 impl image::Image {
     pub(crate) fn alpha_to_full_range(&mut self) -> AvifResult<()> {
-        if self.planes[3].is_none() {
-            return Ok(());
-        }
-        let width = self.width as usize;
-        let depth = self.depth;
-        if self.planes[3].unwrap_ref().is_pointer() {
-            let src = image::Image {
-                width: self.width,
-                height: self.height,
-                depth: self.depth,
-                yuv_format: self.yuv_format,
-                planes: [
-                    None,
-                    None,
-                    None,
-                    Some(self.planes[3].unwrap_ref().try_clone()?),
-                ],
-                row_bytes: [0, 0, 0, self.row_bytes[3]],
-                ..image::Image::default()
-            };
-            self.allocate_planes(Category::Alpha)?;
-            if depth > 8 {
+        match self.planes[3] {
+            // The pixels are not owned. Allocate a new buffer and scale values.
+            Some(Pixels::Pointer(slice)) => {
+                let mut src = self.shallow_clone();
+                src.planes[3] = Some(utils::pixels::Pixels::Pointer(slice));
+                src.row_bytes[3] = self.row_bytes[3];
+                self.allocate_planes(Category::Alpha)?;
                 for y in 0..self.height {
-                    let src_row = src.row16_exact(Plane::A, y)?;
-                    let dst_row = self.row16_exact_mut(Plane::A, y)?;
-                    for x in 0..width {
-                        dst_row[x] = limited_to_full_y(depth, src_row[x]);
-                    }
-                }
-            } else {
-                for y in 0..self.height {
-                    let src_row = src.row_exact(Plane::A, y)?;
-                    let dst_row = self.row_exact_mut(Plane::A, y)?;
-                    for x in 0..width {
+                    let src_row = src.row(Plane::A, y)?;
+                    let dst_row = self.row_mut(Plane::A, y)?;
+                    for x in 0..src.width as usize {
                         dst_row[x] = limited_to_full_y(8, src_row[x] as u16) as u8;
                     }
                 }
             }
-        } else if depth > 8 {
-            for y in 0..self.height {
-                let row = self.row16_exact_mut(Plane::A, y)?;
-                for pixel in row {
-                    *pixel = limited_to_full_y(depth, *pixel);
+            Some(Pixels::Pointer16(slice)) => {
+                let mut src = self.shallow_clone();
+                src.planes[3] = Some(utils::pixels::Pixels::Pointer16(slice));
+                src.row_bytes[3] = self.row_bytes[3];
+                self.allocate_planes(Category::Alpha)?;
+                for y in 0..self.height {
+                    let src_row = src.row16(Plane::A, y)?;
+                    let dst_row = self.row16_mut(Plane::A, y)?;
+                    for x in 0..src.width as usize {
+                        dst_row[x] = limited_to_full_y(src.depth, src_row[x]);
+                    }
                 }
             }
-        } else {
-            for y in 0..self.height {
-                let row = self.row_exact_mut(Plane::A, y)?;
-                for pixel in row {
-                    *pixel = limited_to_full_y(8, *pixel as u16) as u8;
+
+            // The pixels are owned. Scale values in place.
+            Some(Pixels::Buffer(_)) => {
+                for y in 0..self.height {
+                    let row = self.row_mut(Plane::A, y)?;
+                    for pixel in row {
+                        *pixel = limited_to_full_y(8, *pixel as u16) as u8;
+                    }
                 }
             }
+            Some(Pixels::Buffer16(_)) => {
+                let depth = self.depth;
+                for y in 0..self.height {
+                    let row = self.row16_mut(Plane::A, y)?;
+                    for pixel in row {
+                        *pixel = limited_to_full_y(depth, *pixel);
+                    }
+                }
+            }
+            None => (),
         }
         Ok(())
     }
@@ -408,7 +405,7 @@ impl image::Image {
         if self.depth == rgb.depth {
             if self.depth > 8 {
                 for y in 0..self.height {
-                    let dst_row = self.row16_exact_mut(Plane::A, y)?;
+                    let dst_row = self.row16_mut(Plane::A, y)?;
                     let src_row = rgb.row16(y)?;
                     for x in 0..width {
                         dst_row[x] = src_row[(x * channel_count) + src_alpha_offset];
@@ -417,7 +414,7 @@ impl image::Image {
                 return Ok(());
             }
             for y in 0..self.height {
-                let dst_row = self.row_exact_mut(Plane::A, y)?;
+                let dst_row = self.row_mut(Plane::A, y)?;
                 let src_row = rgb.row(y)?;
                 for x in 0..width {
                     dst_row[x] = src_row[(x * channel_count) + src_alpha_offset];
@@ -430,7 +427,7 @@ impl image::Image {
             if rgb.depth > 8 {
                 // u16 to u16 depth rescaling.
                 for y in 0..self.height {
-                    let dst_row = self.row16_exact_mut(Plane::A, y)?;
+                    let dst_row = self.row16_mut(Plane::A, y)?;
                     let src_row = rgb.row16(y)?;
                     for x in 0..width {
                         dst_row[x] = rgb::Image::rescale_alpha_value(
@@ -444,7 +441,7 @@ impl image::Image {
             }
             // u8 to u16 depth rescaling.
             for y in 0..self.height {
-                let dst_row = self.row16_exact_mut(Plane::A, y)?;
+                let dst_row = self.row16_mut(Plane::A, y)?;
                 let src_row = rgb.row(y)?;
                 for x in 0..width {
                     dst_row[x] = rgb::Image::rescale_alpha_value(
@@ -458,7 +455,7 @@ impl image::Image {
         }
         // u16 to u8 depth rescaling.
         for y in 0..self.height {
-            let dst_row = self.row_exact_mut(Plane::A, y)?;
+            let dst_row = self.row_mut(Plane::A, y)?;
             let src_row = rgb.row16(y)?;
             for x in 0..width {
                 dst_row[x] = rgb::Image::rescale_alpha_value(
@@ -482,7 +479,7 @@ mod tests {
 
     use crate::utils::pixels::*;
 
-    use rand::Rng;
+    use rand::RngExt;
     use test_case::test_matrix;
 
     const ALPHA_RGB_FORMATS: [rgb::Format; 4] = [
@@ -628,14 +625,14 @@ mod tests {
         };
         image.allocate_planes(Category::Alpha)?;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut expected_values: Vec<u16> = Vec::new();
         let image_max_channel_f = image.max_channel_f();
         if yuv_depth == 8 {
             for y in 0..height {
-                let row = image.row_exact_mut(Plane::A, y)?;
+                let row = image.row_mut(Plane::A, y)?;
                 for pixel in row {
-                    let value = rng.gen_range(0..256) as u8;
+                    let value = rng.random_range(0..256) as u8;
                     if rgb.depth == 8 {
                         expected_values.push(value as u16);
                     } else {
@@ -650,9 +647,9 @@ mod tests {
             }
         } else {
             for y in 0..height {
-                let row = image.row16_exact_mut(Plane::A, y)?;
+                let row = image.row16_mut(Plane::A, y)?;
                 for pixel in row {
-                    let value = rng.gen_range(0..(1i32 << yuv_depth)) as u16;
+                    let value = rng.random_range(0..(1i32 << yuv_depth)) as u16;
                     if rgb.depth == yuv_depth {
                         expected_values.push(value);
                     } else {
@@ -725,22 +722,22 @@ mod tests {
         };
         image.allocate_planes(Category::Alpha)?;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut expected_values: Vec<u16> = Vec::new();
         if yuv_depth == 8 {
             for y in 0..height {
-                let row = image.row_exact_mut(Plane::A, y)?;
+                let row = image.row_mut(Plane::A, y)?;
                 for pixel in row {
-                    let value = rng.gen_range(0..256) as u8;
+                    let value = rng.random_range(0..256) as u8;
                     expected_values.push((value >> 6) as u16);
                     *pixel = value;
                 }
             }
         } else {
             for y in 0..height {
-                let row = image.row16_exact_mut(Plane::A, y)?;
+                let row = image.row16_mut(Plane::A, y)?;
                 for pixel in row {
-                    let value = rng.gen_range(0..(1i32 << yuv_depth)) as u16;
+                    let value = rng.random_range(0..(1i32 << yuv_depth)) as u16;
                     expected_values.push(value >> (yuv_depth - 2));
                     *pixel = value;
                 }
@@ -784,7 +781,7 @@ mod tests {
         };
         image.allocate_planes(Category::Alpha)?;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut expected_values: Vec<u16> = Vec::new();
         let rgb_max_channel_f = rgb.max_channel_f();
         let rgb_channel_count = rgb.channel_count() as usize;
@@ -794,7 +791,7 @@ mod tests {
             for y in 0..height {
                 let row = &mut rgb.row_mut(y)?[..rgb_pixel_width];
                 for pixels in row.chunks_exact_mut(rgb_channel_count) {
-                    let value = rng.gen_range(0..256) as u8;
+                    let value = rng.random_range(0..256) as u8;
                     if yuv_depth == 8 {
                         expected_values.push(value as u16);
                     } else {
@@ -811,7 +808,7 @@ mod tests {
             for y in 0..height {
                 let row = &mut rgb.row16_mut(y)?[..rgb_pixel_width];
                 for pixels in row.chunks_exact_mut(rgb_channel_count) {
-                    let value = rng.gen_range(0..(1i32 << yuv_depth)) as u16;
+                    let value = rng.random_range(0..(1i32 << yuv_depth)) as u16;
                     if yuv_depth == rgb_depth {
                         expected_values.push(value);
                     } else {
