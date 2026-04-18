@@ -95,6 +95,38 @@ rust_library {
     ],
 }
 
+rust_bindgen {
+    name: "libcrabbyavif_dav1d_bindgen",
+    crate_name: "crabbyavif_dav1d_bindgen",
+    wrapper_src: "sys/dav1d-sys/wrapper.h",
+    source_stem: "dav1d_bindgen",
+    product_available: true,
+    vendor_available: true,
+    header_libs: [
+        "libdav1d",
+    ],
+}
+
+rust_library {
+    name: "libdav1d_sys",
+    crate_name: "dav1d_sys",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    cfgs: ["android_soong"],
+    srcs: [
+        "sys/dav1d-sys/src/lib.rs",
+        // This comment prevents bpfmt -s from sorting this list as lib.rs
+        // always has to be the first in the source list.
+        ":libcrabbyavif_dav1d_bindgen",
+    ],
+    whole_static_libs: [
+        "libdav1d",
+    ],
+    features: [
+        "dav1d",
+    ],
+}
+
 rust_ffi_static {
     name: "libcrabbyavif_ffi",
     crate_name: "crabbyavif",
