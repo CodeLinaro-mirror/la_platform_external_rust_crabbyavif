@@ -9,13 +9,13 @@ third_party {
   last_upgrade_date {
     year: 2026
     month: 4
-    day: 20
+    day: 30
   }
   homepage: "https://github.com/webmproject/CrabbyAvif"
   identifier {
     type: "Git"
     value: "https://github.com/webmproject/CrabbyAvif.git"
-    version: "a4a5d9eae6e5d899be95dc2ccdb979e921476aba"
+    version: "75d8e908458f4ed91f4674f1f62885d9ed87381f"
     primary_source: true
   }
 }

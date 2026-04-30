@@ -805,9 +805,11 @@ fn reconstruct_jxl_header(container: ContainerFeatures) -> AvifResult<Vec<u8>> {
 #[test]
 fn libjxl_enc_dec_test() -> Result<(), AvifError> {
     let mut encoder = Libjxl::default();
-    let mut config = EncoderConfig::default();
-    config.is_single_image = true;
-    config.quality = 100.0;
+    let config = EncoderConfig {
+        is_single_image: true,
+        quality: 100.0,
+        ..Default::default()
+    };
 
     let image = {
         let mut image = Image {
@@ -897,6 +899,7 @@ fn libjxl_enc_dec_test() -> Result<(), AvifError> {
         &mut decoded,
         Category::Color,
         Some(&item),
+        false,
     )?;
 
     assert!(are_images_equal(&image, &decoded)?);
