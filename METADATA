@@ -8,14 +8,14 @@ third_party {
   license_type: NOTICE
   last_upgrade_date {
     year: 2026
-    month: 4
-    day: 30
+    month: 5
+    day: 1
   }
   homepage: "https://github.com/webmproject/CrabbyAvif"
   identifier {
     type: "Git"
     value: "https://github.com/webmproject/CrabbyAvif.git"
-    version: "75d8e908458f4ed91f4674f1f62885d9ed87381f"
+    version: "c433c9a32320aed983e4106931596fbbae3f77ee"
     primary_source: true
   }
 }
