@@ -12,18 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::decoder::tile::SampleTransform;
-#[cfg(feature = "sample_transform")]
-use crate::decoder::tile::*;
 use crate::decoder::track::*;
+use crate::decoder::CompressionFormat;
 use crate::decoder::Extent;
 use crate::decoder::GenericIO;
 use crate::gainmap::GainMapMetadata;
 use crate::image::YuvRange;
 use crate::image::MAX_PLANE_COUNT;
+use crate::internal_utils::sampletransform::*;
 use crate::internal_utils::stream::*;
 use crate::internal_utils::*;
 use crate::utils::clap::CleanAperture;
+use crate::utils::pixels::ChannelIdc;
 use crate::*;
 
 #[derive(Debug, PartialEq)]
@@ -50,8 +50,8 @@ impl BoxHeader {
 #[derive(Debug, Default)]
 pub struct FileTypeBox {
     pub major_brand: String,
-    // minor_version "is informative only" (section 4.3.1 of ISO/IEC 14496-12)
-    compatible_brands: Vec<String>,
+    pub minor_version: String,
+    pub compatible_brands: Vec<String>,
 }
 
 impl FileTypeBox {
@@ -70,41 +70,67 @@ impl FileTypeBox {
         brands.iter().any(|brand| self.has_brand(brand))
     }
 
-    pub(crate) fn is_avif(&self) -> bool {
+    pub(crate) fn is_supported(&self) -> bool {
+        if self.needs_mini() {
+            return true;
+        }
+
         // "avio" also exists but does not identify the file as AVIF on its own. See
         // https://aomediacodec.github.io/av1-avif/v1.1.0.html#image-and-image-collection-brand
         self.has_brand_any(&[
             "avif",
             "avis",
+            #[cfg(feature = "avm")]
+            "av2f",
+            #[cfg(feature = "avm")]
+            "av2s",
             #[cfg(feature = "heic")]
             "heic",
             #[cfg(feature = "heic")]
             "heix",
             #[cfg(feature = "heic")]
             "mif1",
+            #[cfg(feature = "heic")]
+            "msf1",
+            #[cfg(feature = "jpegxl")]
+            "hxlI",
+            #[cfg(feature = "jpegxl")]
+            "hxlS",
         ])
     }
 
     pub(crate) fn needs_meta(&self) -> bool {
         self.has_brand_any(&[
             "avif",
+            #[cfg(feature = "avm")]
+            "av2f",
             #[cfg(feature = "heic")]
             "heic",
             #[cfg(feature = "heic")]
             "heix",
             #[cfg(feature = "heic")]
             "mif1",
+            #[cfg(feature = "jpegxl")]
+            "hxlI",
         ])
     }
 
     pub(crate) fn needs_moov(&self) -> bool {
         self.has_brand_any(&[
             "avis",
+            #[cfg(feature = "avm")]
+            "av2s",
             #[cfg(feature = "heic")]
             "hevc",
             #[cfg(feature = "heic")]
             "msf1",
+            #[cfg(feature = "jpegxl")]
+            "hxlS",
         ])
+    }
+
+    pub(crate) fn needs_mini(&self) -> bool {
+        self.major_brand.as_str() == "mif3" && self.minor_version == "avif"
     }
 
     pub(crate) fn has_tmap(&self) -> bool {
@@ -136,9 +162,82 @@ pub struct ImageSpatialExtents {
     pub height: u32,
 }
 
+impl ChannelIdc {
+    fn from(value: u32) -> ChannelIdc {
+        match value {
+            0 => ChannelIdc::Unused,
+            1 => ChannelIdc::Unspecified,
+            2 => ChannelIdc::FirstColorChannel,
+            3 => ChannelIdc::SecondColorChannel,
+            4 => ChannelIdc::ThirdColorChannel,
+            5 => ChannelIdc::Alpha,
+            6 => ChannelIdc::Depth,
+            7 => ChannelIdc::FourthColorChannel,
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlanePixelInformation {
+    pub depth: u8,
+    pub channel_idc: Option<ChannelIdc>,
+    pub subsampling_type: Option<PixelFormat>,
+    pub subsampling_location: Option<ChromaSamplePosition>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PixelInformation {
-    pub plane_depths: Vec<u8>,
+    pub planes: Vec<PlanePixelInformation>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AlphaInformation {
+    pub is_premultiplied: bool,
+}
+
+#[cfg(feature = "jpegxl")]
+impl PixelInformation {
+    pub fn num_channels_with_idc(&self, channel_idc: ChannelIdc) -> usize {
+        self.planes
+            .iter()
+            .filter(|plane| plane.channel_idc == Some(channel_idc))
+            .count()
+    }
+    pub fn num_color_channels(&self) -> AvifResult<u32> {
+        if self.planes.iter().any(|plane| plane.channel_idc.is_some()) {
+            if self.planes.iter().any(|plane| plane.channel_idc.is_none()) {
+                return AvifError::not_implemented();
+            }
+            match (
+                self.num_channels_with_idc(ChannelIdc::FirstColorChannel),
+                self.num_channels_with_idc(ChannelIdc::SecondColorChannel),
+                self.num_channels_with_idc(ChannelIdc::ThirdColorChannel),
+                self.num_channels_with_idc(ChannelIdc::FourthColorChannel),
+            ) {
+                (1, 0, 0, 0) => Ok(1),
+                (1, 1, 1, 0) => Ok(3),
+                _ => AvifError::not_implemented(),
+            }
+        } else {
+            u32_from_usize(self.planes.len())
+        }
+    }
+    pub fn bit_depth(&self) -> AvifResult<u8> {
+        let depth = self
+            .planes
+            .first()
+            .ok_or_else(|| {
+                AvifError::bmff_parse_failed::<(), _>("Empty pixi property").unwrap_err()
+            })?
+            .depth;
+        if self.planes.iter().any(|plane| plane.depth != depth) {
+            return AvifError::bmff_parse_failed(format!(
+                "Not all pixi planes have the same depth {depth}"
+            ));
+        }
+        Ok(depth)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -155,6 +254,23 @@ pub struct Av1CodecConfiguration {
     pub raw_data: Vec<u8>,
 }
 
+#[cfg(feature = "avm")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Av2CodecConfiguration {
+    // TODO: b/437292541 - Match AV2-ISOBMFF once finalized.
+    pub seq_profile: u8,
+    pub seq_level_idx0: u8,
+    pub seq_tier_0: u8,
+    pub bitdepth_idx: u8,
+    pub monochrome: bool,
+    pub chroma_subsampling_x: u8,
+    pub chroma_subsampling_y: u8,
+    // conf_win
+    pub chroma_sample_position: ChromaSamplePosition,
+    // initial_presentation_delay and other fields
+    pub raw_data: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HevcCodecConfiguration {
     pub bitdepth: u8,
@@ -165,45 +281,101 @@ pub struct HevcCodecConfiguration {
     pub pps: Vec<u8>,
 }
 
-impl CodecConfiguration {
+#[cfg(feature = "jpegxl")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JpegXlCodecConfiguration {
+    pub have_animation: bool,
+    pub modular_16bit_buffers: bool,
+    pub xyb_encoded: bool,
+    pub level: u8,
+}
+
+impl Av1CodecConfiguration {
     pub(crate) fn depth(&self) -> u8 {
-        match self {
-            Self::Av1(config) => match config.twelve_bit {
-                true => 12,
-                false => match config.high_bitdepth {
-                    true => 10,
-                    false => 8,
-                },
+        match self.twelve_bit {
+            true => 12,
+            false => match self.high_bitdepth {
+                true => 10,
+                false => 8,
             },
-            Self::Hevc(config) => config.bitdepth,
+        }
+    }
+    pub(crate) fn pixel_format(&self) -> PixelFormat {
+        if self.monochrome {
+            PixelFormat::Yuv400
+        } else if self.chroma_subsampling_x == 1 && self.chroma_subsampling_y == 1 {
+            PixelFormat::Yuv420
+        } else if self.chroma_subsampling_x == 1 {
+            PixelFormat::Yuv422
+        } else {
+            PixelFormat::Yuv444
+        }
+    }
+}
+
+#[cfg(feature = "avm")]
+impl Av2CodecConfiguration {
+    pub(crate) fn depth(&self) -> u8 {
+        match self.bitdepth_idx {
+            0 => 10,
+            1 => 8,
+            2 => 12,
+            _ => unreachable!(),
+        }
+    }
+    pub(crate) fn pixel_format(&self) -> PixelFormat {
+        match (
+            self.monochrome,
+            self.chroma_subsampling_x,
+            self.chroma_subsampling_y,
+        ) {
+            (true, 1, 1) => PixelFormat::Yuv400,
+            (false, 1, 1) => PixelFormat::Yuv420,
+            (false, 1, 0) => PixelFormat::Yuv422,
+            (false, 0, 0) => PixelFormat::Yuv444,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl CodecConfiguration {
+    pub(crate) fn depth(&self) -> Option<u8> {
+        match self {
+            Self::Av1(config) => Some(config.depth()),
+            #[cfg(feature = "avm")]
+            Self::Av2(config) => Some(config.depth()),
+            Self::Hevc(config) => Some(config.bitdepth),
+            #[cfg(feature = "jpegxl")]
+            Self::JpegXl(_) => None,
         }
     }
 
-    pub(crate) fn pixel_format(&self) -> PixelFormat {
+    pub(crate) fn pixel_format(&self) -> Option<PixelFormat> {
         match self {
-            Self::Av1(config) => {
-                if config.monochrome {
-                    PixelFormat::Yuv400
-                } else if config.chroma_subsampling_x == 1 && config.chroma_subsampling_y == 1 {
-                    PixelFormat::Yuv420
-                } else if config.chroma_subsampling_x == 1 {
-                    PixelFormat::Yuv422
-                } else {
-                    PixelFormat::Yuv444
-                }
-            }
-            Self::Hevc(config) => config.pixel_format,
+            Self::Av1(config) => Some(config.pixel_format()),
+            #[cfg(feature = "avm")]
+            Self::Av2(config) => Some(config.pixel_format()),
+            Self::Hevc(config) => Some(config.pixel_format),
+            #[cfg(feature = "jpegxl")]
+            Self::JpegXl(_) => None,
         }
     }
 
     pub(crate) fn chroma_sample_position(&self) -> ChromaSamplePosition {
         match self {
             Self::Av1(config) => config.chroma_sample_position,
+            #[cfg(feature = "avm")]
+            Self::Av2(config) => config.chroma_sample_position,
             Self::Hevc(_) => {
                 // It is okay to always return ChromaSamplePosition::default() here since that is
                 // the only format that android_mediacodec returns.
                 // TODO: b/370549923 - Identify the correct chroma sample position from the codec
                 // configuration data.
+                ChromaSamplePosition::default()
+            }
+            #[cfg(feature = "jpegxl")]
+            Self::JpegXl(_) => {
+                // TODO: b/456440247 - Return None instead. The information should be fetched from pixi.
                 ChromaSamplePosition::default()
             }
         }
@@ -213,6 +385,8 @@ impl CodecConfiguration {
     pub(crate) fn raw_data(&self) -> Vec<u8> {
         match self {
             Self::Av1(config) => config.raw_data.clone(),
+            #[cfg(feature = "avm")]
+            Self::Av2(config) => unreachable!(),
             Self::Hevc(config) => {
                 // For HEVC, the codec specific data consists of the following 3 NAL units in
                 // order: VPS, SPS and PPS. Each unit should be preceded by a start code of
@@ -227,34 +401,43 @@ impl CodecConfiguration {
                 }
                 data
             }
+            #[cfg(feature = "jpegxl")]
+            Self::JpegXl(_) => unreachable!(),
         }
     }
 
     pub fn profile(&self) -> u8 {
         match self {
             Self::Av1(config) => config.seq_profile,
+            #[cfg(feature = "avm")]
+            Self::Av2(config) => config.seq_profile,
             Self::Hevc(_) => {
                 // TODO: b/370549923 - Identify the correct profile from the codec configuration
                 // data.
                 0
             }
+            #[cfg(feature = "jpegxl")]
+            Self::JpegXl(_) => unreachable!(),
         }
     }
 
     #[cfg(feature = "android_mediacodec")]
     pub(crate) fn nal_length_size(&self) -> u8 {
         match self {
-            Self::Av1(_) => 0, // Unused. This function is only used for HEVC.
             Self::Hevc(config) => config.nal_length_size,
+            _ => 0, // Unused. This function is only used for HEVC.
         }
     }
 
-    pub(crate) fn is_avif(&self) -> bool {
-        matches!(self, Self::Av1(_))
-    }
-
-    pub(crate) fn is_heic(&self) -> bool {
-        matches!(self, Self::Hevc(_))
+    pub(crate) fn compression_format(&self) -> CompressionFormat {
+        match self {
+            Self::Av1(_) => CompressionFormat::Avif,
+            #[cfg(feature = "avm")]
+            Self::Av2(_) => CompressionFormat::Avif2,
+            Self::Hevc(_) => CompressionFormat::Heic,
+            #[cfg(feature = "jpegxl")]
+            Self::JpegXl(_) => CompressionFormat::JpegXl,
+        }
     }
 }
 
@@ -268,19 +451,18 @@ pub enum ColorInformation {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CodecConfiguration {
     Av1(Av1CodecConfiguration),
+    #[cfg(feature = "avm")]
+    Av2(Av2CodecConfiguration),
     Hevc(HevcCodecConfiguration),
-}
-
-impl Default for CodecConfiguration {
-    fn default() -> Self {
-        Self::Av1(Av1CodecConfiguration::default())
-    }
+    #[cfg(feature = "jpegxl")]
+    JpegXl(JpegXlCodecConfiguration),
 }
 
 #[derive(Clone, Debug)]
 pub enum ItemProperty {
     ImageSpatialExtents(ImageSpatialExtents),
     PixelInformation(PixelInformation),
+    AlphaInformation(AlphaInformation),
     CodecConfiguration(CodecConfiguration),
     ColorInformation(ColorInformation),
     PixelAspectRatio(PixelAspectRatio),
@@ -293,6 +475,7 @@ pub enum ItemProperty {
     AV1LayeredImageIndexing([usize; 3]),
     ContentLightLevelInformation(ContentLightLevelInformation),
     Unknown(String),
+    Unused, // Such as a FreeBox 'free'.
 }
 
 // Section 8.11.14 of ISO/IEC 14496-12.
@@ -308,9 +491,9 @@ pub struct ItemPropertyAssociation {
 #[derive(Debug, Default)]
 pub struct ItemInfo {
     pub item_id: u32,
-    item_protection_index: u16,
+    pub item_protection_index: u16,
     pub item_type: String,
-    item_name: String,
+    pub item_name: String,
     pub content_type: String,
 }
 
@@ -375,9 +558,7 @@ fn parse_header(stream: &mut IStream, top_level: bool) -> AvifResult<BoxHeader> 
         //   box), and be the last box in its 'file', and its payload extends to the end of that
         //   enclosing 'file'. This is normally only used for a MediaDataBox.
         if !top_level {
-            return Err(AvifError::BmffParseFailed(
-                "non-top-level box with size 0".into(),
-            ));
+            return AvifError::bmff_parse_failed("non-top-level box with size 0");
         }
         return Ok(BoxHeader {
             box_type,
@@ -387,7 +568,7 @@ fn parse_header(stream: &mut IStream, top_level: bool) -> AvifResult<BoxHeader> 
     checked_decr!(size, u64_from_usize(stream.offset - start_offset)?);
     let size = usize_from_u64(size)?;
     if !top_level && size > stream.bytes_left()? {
-        return Err(AvifError::BmffParseFailed("possibly truncated box".into()));
+        return AvifError::bmff_parse_failed("possibly truncated box");
     }
     Ok(BoxHeader {
         box_type,
@@ -403,6 +584,15 @@ fn parse_truncated_ftyp(stream: &mut IStream) -> FileTypeBox {
         Ok(major_brand) => major_brand,
         Err(_) => return FileTypeBox::default(),
     };
+    let minor_version = match stream.read_string(4) {
+        Ok(minor_version) => minor_version,
+        Err(_) => {
+            return FileTypeBox {
+                major_brand,
+                ..Default::default()
+            }
+        }
+    };
     let mut compatible_brands: Vec<String> = Vec::new();
     // unsigned int(32) compatible_brands[];  // to end of the box
     while stream.has_bytes_left().unwrap_or_default() {
@@ -413,6 +603,7 @@ fn parse_truncated_ftyp(stream: &mut IStream) -> FileTypeBox {
     }
     FileTypeBox {
         major_brand,
+        minor_version,
         compatible_brands,
     }
 }
@@ -422,12 +613,12 @@ fn parse_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
     // unsigned int(32) major_brand;
     let major_brand = stream.read_string(4)?;
     // unsigned int(4) minor_version;
-    stream.skip_u32()?;
+    let minor_version = stream.read_string(4)?;
     if stream.bytes_left()? % 4 != 0 {
-        return Err(AvifError::BmffParseFailed(format!(
+        return AvifError::bmff_parse_failed(format!(
             "Box[ftyp] contains a compatible brands section that isn't divisible by 4 {}",
             stream.bytes_left()?
-        )));
+        ));
     }
     let mut compatible_brands: Vec<String> = create_vec_exact(stream.bytes_left()? / 4)?;
     // unsigned int(32) compatible_brands[];  // to end of the box
@@ -436,6 +627,7 @@ fn parse_ftyp(stream: &mut IStream) -> AvifResult<FileTypeBox> {
     }
     Ok(FileTypeBox {
         major_brand,
+        minor_version,
         compatible_brands,
     })
 }
@@ -446,17 +638,15 @@ fn parse_hdlr(stream: &mut IStream) -> AvifResult<String> {
     // unsigned int(32) pre_defined = 0;
     let predefined = stream.read_u32()?;
     if predefined != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Box[hdlr] contains a pre_defined value that is nonzero".into(),
-        ));
+        return AvifError::bmff_parse_failed(
+            "Box[hdlr] contains a pre_defined value that is nonzero",
+        );
     }
     // unsigned int(32) handler_type;
     let handler_type = stream.read_string(4)?;
     // const unsigned int(32)[3] reserved = 0;
     if stream.read_u32()? != 0 || stream.read_u32()? != 0 || stream.read_u32()? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Box[hdlr] contains invalid reserved bits".into(),
-        ));
+        return AvifError::bmff_parse_failed("Box[hdlr] contains invalid reserved bits");
     }
     // string name;
     // Verify that a valid string is here, but don't bother to store it:
@@ -470,27 +660,27 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
     // Section 8.11.3.2 of ISO/IEC 14496-12.
     let (version, _flags) = stream.read_version_and_flags()?;
     if version > 2 {
-        return Err(AvifError::BmffParseFailed(format!(
+        return AvifError::bmff_parse_failed(format!(
             "Box[iloc] has an unsupported version: {version}"
-        )));
+        ));
     }
-    let mut iloc = ItemLocationBox::default();
-    let mut bits = stream.sub_bit_stream(2)?;
-    // unsigned int(4) offset_size;
-    iloc.offset_size = bits.read(4)? as u8;
-    // unsigned int(4) length_size;
-    iloc.length_size = bits.read(4)? as u8;
-    // unsigned int(4) base_offset_size;
-    iloc.base_offset_size = bits.read(4)? as u8;
-    iloc.index_size = if version == 1 || version == 2 {
-        // unsigned int(4) index_size;
-        bits.read(4)? as u8
-    } else {
-        // unsigned int(4) reserved;
-        bits.skip(4)?;
-        0
+    let mut iloc = ItemLocationBox {
+        // unsigned int(4) offset_size;
+        offset_size: stream.read_bits(4)? as u8,
+        // unsigned int(4) length_size;
+        length_size: stream.read_bits(4)? as u8,
+        // unsigned int(4) base_offset_size;
+        base_offset_size: stream.read_bits(4)? as u8,
+        index_size: if version == 1 || version == 2 {
+            // unsigned int(4) index_size;
+            stream.read_bits(4)? as u8
+        } else {
+            // unsigned int(4) reserved;
+            stream.skip_bits(4)?;
+            0
+        },
+        items: vec![],
     };
-    assert_eq!(bits.remaining_bits()?, 0);
 
     // Section 8.11.3.3 of ISO/IEC 14496-12.
     for size in [
@@ -500,9 +690,7 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
         iloc.index_size,
     ] {
         if ![0u8, 4, 8].contains(&size) {
-            return Err(AvifError::BmffParseFailed(format!(
-                "Box[iloc] has invalid size: {size}"
-            )));
+            return AvifError::bmff_parse_failed(format!("Box[iloc] has invalid size: {size}"));
         }
     }
 
@@ -525,27 +713,24 @@ fn parse_iloc(stream: &mut IStream) -> AvifResult<ItemLocationBox> {
             ..ItemLocationEntry::default()
         };
         if entry.item_id == 0 {
-            return Err(AvifError::BmffParseFailed(format!(
+            return AvifError::bmff_parse_failed(format!(
                 "Box[iloc] has invalid item id: {}",
                 entry.item_id
-            )));
+            ));
         }
         if version == 1 || version == 2 {
-            let mut bits = stream.sub_bit_stream(2)?;
             // unsigned int(12) reserved = 0;
-            if bits.read(12)? != 0 {
-                return Err(AvifError::BmffParseFailed(
-                    "Box[iloc] has invalid reserved bits".into(),
-                ));
+            if stream.read_bits(12)? != 0 {
+                return AvifError::bmff_parse_failed("Box[iloc] has invalid reserved bits");
             }
             // unsigned int(4) construction_method;
-            entry.construction_method = bits.read(4)? as u8;
+            entry.construction_method = stream.read_bits(4)? as u8;
             // 0: file offset, 1: idat offset, 2: item offset.
             if entry.construction_method != 0 && entry.construction_method != 1 {
-                return Err(AvifError::BmffParseFailed(format!(
+                return AvifError::bmff_parse_failed(format!(
                     "Box[iloc] has unknown construction_method: {}",
                     entry.construction_method
-                )));
+                ));
             }
         }
         // unsigned int(16) data_reference_index;
@@ -597,109 +782,248 @@ fn parse_ispe(stream: &mut IStream) -> AvifResult<ItemProperty> {
 
 fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // Section 6.5.6.2 of ISO/IEC 23008-12.
-    let (_version, _flags) = stream.read_and_enforce_version_and_flags(0)?;
+    let (_version, px_flags) = stream.read_and_enforce_version_and_flags(0)?;
     // unsigned int (8) num_channels;
     let num_channels = stream.read_u8()? as usize;
     if num_channels == 0 || num_channels > MAX_PLANE_COUNT {
-        return Err(AvifError::BmffParseFailed(format!(
+        return AvifError::bmff_parse_failed(format!(
             "Invalid plane count {num_channels} in pixi box"
-        )));
+        ));
     }
     let mut pixi = PixelInformation {
-        plane_depths: create_vec_exact(num_channels)?,
+        planes: create_vec_exact(num_channels)?,
     };
     for _ in 0..num_channels {
-        // unsigned int (8) bits_per_channel;
-        pixi.plane_depths.push(stream.read_u8()?);
-        if pixi.plane_depths.last().unwrap() != pixi.plane_depths.first().unwrap() {
-            return Err(AvifError::UnsupportedDepth);
+        pixi.planes.push(PlanePixelInformation {
+            depth: stream.read_u8()?, // unsigned int (8) bits_per_channel;
+            ..Default::default()
+        });
+        if pixi.planes.last().unwrap().depth != pixi.planes.first().unwrap().depth {
+            return AvifError::unsupported_depth();
         }
     }
-    if !Image::is_supported_depth(*pixi.plane_depths.last().unwrap()) {
-        return Err(AvifError::UnsupportedDepth);
+    if px_flags & 1 != 0 {
+        // See ISO/IEC 23008-12 DAM 2.
+        for i in 0..num_channels {
+            pixi.planes[i].channel_idc = Some(ChannelIdc::from(stream.read_bits(3)?)); // unsigned int(3) channel_idc;
+            stream.skip_bits(1)?; // unsigned int(1) reserved = 0;
+            let component_format = stream.read_bits(2)?; // unsigned int(2) component_format;
+            if component_format != 0 {
+                // Only unsigned integer samples are supported. Float and complex types are not.
+                return AvifError::not_implemented();
+            }
+
+            let subsampling_flag = stream.read_bool()?; // unsigned int(1) subsampling_flag;
+            let channel_label_flag = stream.read_bool()?; // unsigned int(1) channel_label_flag;
+            if subsampling_flag {
+                // unsigned int(4) subsampling_type;
+                pixi.planes[i].subsampling_type = Some(match stream.read_bits(4)? {
+                    0 => PixelFormat::Yuv444,
+                    1 => PixelFormat::Yuv422,
+                    2 => PixelFormat::Yuv420,
+                    _ => return AvifError::not_implemented(),
+                });
+                // unsigned int(4) subsampling_location;
+                let subsampling_location = stream.read_bits(4)?;
+                let horizontal_position = match (
+                    pixi.planes[i].subsampling_type.unwrap(),
+                    subsampling_location,
+                ) {
+                    (PixelFormat::Yuv444, 0..5) => 0.0,
+                    (PixelFormat::Yuv422 | PixelFormat::Yuv420, 0 | 2 | 4) => 0.0,
+                    (PixelFormat::Yuv422 | PixelFormat::Yuv420, 1 | 3 | 5) => 0.5,
+                    _ => return AvifError::not_implemented(),
+                };
+                let vertical_position = match (
+                    pixi.planes[i].subsampling_type.unwrap(),
+                    subsampling_location,
+                ) {
+                    (PixelFormat::Yuv444 | PixelFormat::Yuv422, 0..5) => 0.0,
+                    (PixelFormat::Yuv420, 0 | 1) => 0.5,
+                    (PixelFormat::Yuv420, 2 | 3) => 0.0,
+                    (PixelFormat::Yuv420, 4 | 5) => 1.0,
+                    _ => return AvifError::not_implemented(),
+                };
+                pixi.planes[i].subsampling_location =
+                    Some(match (horizontal_position, vertical_position) {
+                        (0.0, 0.0) => ChromaSamplePosition::Colocated,
+                        (0.0, 0.5) => ChromaSamplePosition::Vertical,
+                        _ => ChromaSamplePosition::Unknown,
+                    });
+            }
+            if channel_label_flag {
+                stream.read_c_string()?; // utf8string channel_label;
+            }
+        }
+    }
+    if !Image::is_supported_depth(pixi.planes.last().unwrap().depth) {
+        return AvifError::unsupported_depth();
     }
     Ok(ItemProperty::PixelInformation(pixi))
 }
 
+fn parse_alpi(stream: &mut IStream) -> AvifResult<ItemProperty> {
+    // Section 12.1.11.2 of ISO/IEC 14496-12 8th ed DAM 2.
+    let (_, flags) = stream.read_and_enforce_version_and_flags(0)?;
+    let is_premultiplied = match flags & 0x3 {
+        0 => false,
+        1 => true,
+        // TODO: b/473502178 - Support color samples premultiplied by alpha in linear RGB space
+        2 => return AvifError::not_implemented(),
+        _ => return AvifError::bmff_parse_failed("Reserved premultiplication_mode in alpi box"),
+    };
+    if flags & 0x4 != 0 {
+        return AvifError::not_implemented();
+    }
+    let opaque_value = stream.read_u16()?; // unsigned int (16) opaque_value;
+    let transparent_value = stream.read_u16()?; // unsigned int (16) transparent_value;
+
+    // TODO: b/473502178 - Adapt the expected opaque_value to the alpha sample bit depth.
+    if opaque_value != 255 && transparent_value != 0 {
+        return AvifError::not_implemented();
+    }
+    Ok(ItemProperty::AlphaInformation(AlphaInformation {
+        is_premultiplied,
+    }))
+}
+
 #[allow(non_snake_case)]
 fn parse_av1C(stream: &mut IStream) -> AvifResult<ItemProperty> {
-    let raw_data = stream.get_immutable_vec(stream.bytes_left()?)?;
-    // See https://aomediacodec.github.io/av1-isobmff/v1.2.0.html#av1codecconfigurationbox-syntax.
-    let mut bits = stream.sub_bit_stream(4)?;
-    // unsigned int (1) marker = 1;
-    let marker = bits.read(1)?;
-    if marker != 1 {
-        return Err(AvifError::BmffParseFailed(format!(
-            "Invalid marker ({marker}) in av1C"
-        )));
-    }
-    // unsigned int (7) version = 1;
-    let version = bits.read(7)?;
-    if version != 1 {
-        return Err(AvifError::BmffParseFailed(format!(
-            "Invalid version ({version}) in av1C"
-        )));
-    }
-    let av1C = Av1CodecConfiguration {
-        // unsigned int(3) seq_profile;
-        // unsigned int(5) seq_level_idx_0;
-        seq_profile: bits.read(3)? as u8,
-        seq_level_idx0: bits.read(5)? as u8,
-        // unsigned int(1) seq_tier_0;
-        // unsigned int(1) high_bitdepth;
-        // unsigned int(1) twelve_bit;
-        // unsigned int(1) monochrome;
-        // unsigned int(1) chroma_subsampling_x;
-        // unsigned int(1) chroma_subsampling_y;
-        // unsigned int(2) chroma_sample_position;
-        seq_tier0: bits.read(1)? as u8,
-        high_bitdepth: bits.read_bool()?,
-        twelve_bit: bits.read_bool()?,
-        monochrome: bits.read_bool()?,
-        chroma_subsampling_x: bits.read(1)? as u8,
-        chroma_subsampling_y: bits.read(1)? as u8,
-        chroma_sample_position: bits.read(2)?.into(),
-        raw_data,
-    };
+    Ok(ItemProperty::CodecConfiguration(CodecConfiguration::Av1(
+        Av1CodecConfiguration::parse(stream)?,
+    )))
+}
 
-    // unsigned int(3) reserved = 0;
-    if bits.read(3)? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Invalid reserved bits in av1C".into(),
-        ));
+impl Av1CodecConfiguration {
+    #[allow(non_snake_case)]
+    pub(crate) fn parse(stream: &mut IStream) -> AvifResult<Av1CodecConfiguration> {
+        let raw_data = stream.get_immutable_vec(stream.bytes_left()?)?;
+        // See https://aomediacodec.github.io/av1-isobmff/v1.2.0.html#av1codecconfigurationbox-syntax.
+        // unsigned int (1) marker = 1;
+        let marker = stream.read_bits(1)?;
+        if marker != 1 {
+            return AvifError::bmff_parse_failed(format!("Invalid marker ({marker}) in av1C"));
+        }
+        // unsigned int (7) version = 1;
+        let version = stream.read_bits(7)?;
+        if version != 1 {
+            return AvifError::bmff_parse_failed(format!("Invalid version ({version}) in av1C"));
+        }
+        let av1C = Av1CodecConfiguration {
+            // unsigned int(3) seq_profile;
+            // unsigned int(5) seq_level_idx_0;
+            seq_profile: stream.read_bits(3)? as u8,
+            seq_level_idx0: stream.read_bits(5)? as u8,
+            // unsigned int(1) seq_tier_0;
+            // unsigned int(1) high_bitdepth;
+            // unsigned int(1) twelve_bit;
+            // unsigned int(1) monochrome;
+            // unsigned int(1) chroma_subsampling_x;
+            // unsigned int(1) chroma_subsampling_y;
+            // unsigned int(2) chroma_sample_position;
+            seq_tier0: stream.read_bits(1)? as u8,
+            high_bitdepth: stream.read_bool()?,
+            twelve_bit: stream.read_bool()?,
+            monochrome: stream.read_bool()?,
+            chroma_subsampling_x: stream.read_bits(1)? as u8,
+            chroma_subsampling_y: stream.read_bits(1)? as u8,
+            chroma_sample_position: stream.read_bits(2)?.into(),
+            raw_data,
+        };
+
+        // unsigned int(3) reserved = 0;
+        if stream.read_bits(3)? != 0 {
+            return AvifError::bmff_parse_failed("Invalid reserved bits in av1C");
+        }
+        // unsigned int(1) initial_presentation_delay_present;
+        if stream.read_bits(1)? == 1 {
+            // unsigned int(4) initial_presentation_delay_minus_one;
+            stream.read_bits(4)?;
+        } else {
+            // unsigned int(4) reserved = 0;
+            if stream.read_bits(4)? != 0 {
+                return AvifError::bmff_parse_failed("Invalid reserved bits in av1C");
+            }
+        }
+
+        // https://aomediacodec.github.io/av1-avif/v1.1.0.html#av1-configuration-item-property:
+        //   - Sequence Header OBUs should not be present in the AV1CodecConfigurationBox.
+        // This is ignored.
+        //   - If a Sequence Header OBU is present in the AV1CodecConfigurationBox, it shall match the
+        //     Sequence Header OBU in the AV1 Image Item Data.
+        // This is not enforced.
+        //   - The values of the fields in the AV1CodecConfigurationBox shall match those of the
+        //     Sequence Header OBU in the AV1 Image Item Data.
+        // This is not enforced (?).
+        //   - Metadata OBUs, if present, shall match the values given in other item properties, such as
+        //     the PixelInformationProperty or ColourInformationBox.
+        // This is not enforced.
+
+        // unsigned int(8) configOBUs[];
+
+        Ok(av1C)
     }
-    // unsigned int(1) initial_presentation_delay_present;
-    if bits.read(1)? == 1 {
-        // unsigned int(4) initial_presentation_delay_minus_one;
-        bits.read(4)?;
-    } else {
-        // unsigned int(4) reserved = 0;
-        if bits.read(4)? != 0 {
-            return Err(AvifError::BmffParseFailed(
-                "Invalid reserved bits in av1C".into(),
+}
+
+#[cfg(feature = "avm")]
+#[allow(non_snake_case)]
+fn parse_av2C(stream: &mut IStream) -> AvifResult<ItemProperty> {
+    Ok(ItemProperty::CodecConfiguration(CodecConfiguration::Av2(
+        Av2CodecConfiguration::parse(stream)?,
+    )))
+}
+
+#[cfg(feature = "avm")]
+impl Av2CodecConfiguration {
+    #[allow(non_snake_case)]
+    pub(crate) fn parse(stream: &mut IStream) -> AvifResult<Av2CodecConfiguration> {
+        // TODO: b/437292541 - Match write_av2_codec_config() once AV2-ISOBMFF is finalized.
+        let raw_data = stream.get_immutable_vec(stream.bytes_left()?)?;
+        // unsigned int (1) marker = 1;
+        let marker = stream.read_bits(1)?;
+        if marker != 1 {
+            return AvifError::bmff_parse_failed(format!("Invalid marker {marker} in av2C"));
+        }
+        // unsigned int (7) version = 1;
+        let version = stream.read_bits(7)?;
+        if version != 1 {
+            return AvifError::bmff_parse_failed(format!("Invalid version {version} in av2C"));
+        }
+        let av2C = Av2CodecConfiguration {
+            seq_profile: stream.read_bits(3)? as u8,
+            seq_level_idx0: stream.read_bits(5)? as u8,
+            seq_tier_0: stream.read_bits(1)? as u8,
+            bitdepth_idx: stream.read_bits(2)? as u8,
+            monochrome: stream.read_bool()?,
+            chroma_subsampling_x: stream.read_bits(1)? as u8,
+            chroma_subsampling_y: stream.read_bits(1)? as u8,
+            chroma_sample_position: stream.read_bits(3)?.into(),
+            raw_data,
+        };
+        if av2C.bitdepth_idx > 2 {
+            return AvifError::bmff_parse_failed(format!(
+                "Invalid bitdepth_idx {} in av2C",
+                av2C.bitdepth_idx
             ));
         }
+
+        // unsigned int(2) reserved = 0;
+        if stream.read_bits(2)? != 0 {
+            return AvifError::bmff_parse_failed("Invalid reserved bits in av2C");
+        }
+        // unsigned int(1) initial_presentation_delay_present;
+        if stream.read_bits(1)? == 1 {
+            // unsigned int(4) initial_presentation_delay_minus_one;
+            stream.skip_bits(4)?;
+        } else {
+            // unsigned int(4) reserved = 0;
+            if stream.read_bits(4)? != 0 {
+                return AvifError::bmff_parse_failed("Invalid reserved bits in av2C");
+            }
+        }
+
+        Ok(av2C)
     }
-    assert_eq!(bits.remaining_bits()?, 0);
-
-    // https://aomediacodec.github.io/av1-avif/v1.1.0.html#av1-configuration-item-property:
-    //   - Sequence Header OBUs should not be present in the AV1CodecConfigurationBox.
-    // This is ignored.
-    //   - If a Sequence Header OBU is present in the AV1CodecConfigurationBox, it shall match the
-    //     Sequence Header OBU in the AV1 Image Item Data.
-    // This is not enforced.
-    //   - The values of the fields in the AV1CodecConfigurationBox shall match those of the
-    //     Sequence Header OBU in the AV1 Image Item Data.
-    // This is not enforced (?).
-    //   - Metadata OBUs, if present, shall match the values given in other item properties, such as
-    //     the PixelInformationProperty or ColourInformationBox.
-    // This is not enforced.
-
-    // unsigned int(8) configOBUs[];
-
-    Ok(ItemProperty::CodecConfiguration(CodecConfiguration::Av1(
-        av1C,
-    )))
 }
 
 #[allow(non_snake_case)]
@@ -708,11 +1032,10 @@ fn parse_hvcC(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // unsigned int(8) configurationVersion;
     let configuration_version = stream.read_u8()?;
     if configuration_version != 0 && configuration_version != 1 {
-        return Err(AvifError::BmffParseFailed(format!(
+        return AvifError::bmff_parse_failed(format!(
             "Unknown configurationVersion({configuration_version}) in hvcC. Expected 0 or 1."
-        )));
+        ));
     }
-    let mut bits = stream.sub_bit_stream(21)?;
     // unsigned int(2) general_profile_space;
     // unsigned int(1) general_tier_flag;
     // unsigned int(5) general_profile_idc;
@@ -724,9 +1047,9 @@ fn parse_hvcC(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // bit(6) reserved = '111111'b;
     // unsigned int(2) parallelismType;
     // bit(6) reserved = '111111'b;
-    bits.skip(2 + 1 + 5 + 32 + 48 + 8 + 4 + 12 + 6 + 2 + 6)?;
+    stream.skip_bits(2 + 1 + 5 + 32 + 48 + 8 + 4 + 12 + 6 + 2 + 6)?;
     // unsigned int(2) chroma_format_idc;
-    let pixel_format = match bits.read(2)? {
+    let pixel_format = match stream.read_bits(2)? {
         // Defined in ISO/IEC 23008-2 Section 6.2.
         0 => PixelFormat::Yuv400,
         1 => PixelFormat::Yuv420,
@@ -735,19 +1058,18 @@ fn parse_hvcC(stream: &mut IStream) -> AvifResult<ItemProperty> {
         _ => PixelFormat::Yuv444,
     };
     // bit(5) reserved = '11111'b;
-    bits.skip(5)?;
+    stream.skip_bits(5)?;
     // unsigned int(3) bit_depth_luma_minus8;
-    let bitdepth = bits.read(3)? as u8 + 8;
+    let bitdepth = stream.read_bits(3)? as u8 + 8;
     // bit(5) reserved = '11111'b;
     // unsigned int(3) bit_depth_chroma_minus8;
     // unsigned int(16) avgFrameRate;
     // unsigned int(2) constantFrameRate;
     // unsigned int(3) numTemporalLayers;
     // unsigned int(1) temporalIdNested;
-    bits.skip(5 + 3 + 16 + 2 + 3 + 1)?;
+    stream.skip_bits(5 + 3 + 16 + 2 + 3 + 1)?;
     // unsigned int(2) lengthSizeMinusOne;
-    let nal_length_size = 1 + bits.read(2)? as u8;
-    assert!(bits.remaining_bits()? == 0);
+    let nal_length_size = 1 + stream.read_bits(2)? as u8;
 
     // unsigned int(8) numOfArrays;
     let num_of_arrays = stream.read_u8()?;
@@ -786,6 +1108,36 @@ fn parse_hvcC(stream: &mut IStream) -> AvifResult<ItemProperty> {
     )))
 }
 
+#[allow(non_snake_case)]
+#[cfg(feature = "jpegxl")]
+fn parse_hxlC(stream: &mut IStream) -> AvifResult<ItemProperty> {
+    // unsigned int(3) version;
+    let version = stream.read_bits(3)? as u8;
+    if version != 0 {
+        return AvifError::bmff_parse_failed(format!(
+            "Unknown version({version}) in hxlC. Expected 0."
+        ));
+    }
+    // unsigned int(2) reserved = 0;
+    stream.skip_bits(2)?;
+    // unsigned int(1) have_animation;
+    let have_animation = stream.read_bool()?;
+    // unsigned int(1) modular_16bit_buffers;
+    let modular_16bit_buffers = stream.read_bool()?;
+    // unsigned int(1) xyb_encoded;
+    let xyb_encoded = stream.read_bool()?;
+    // unsigned int(8) level;
+    let level = stream.read_bits(3)? as u8;
+    Ok(ItemProperty::CodecConfiguration(
+        CodecConfiguration::JpegXl(JpegXlCodecConfiguration {
+            have_animation,
+            modular_16bit_buffers,
+            xyb_encoded,
+            level,
+        }),
+    ))
+}
+
 fn parse_colr(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // Section 12.1.5.2 of ISO/IEC 14496-12.
 
@@ -798,9 +1150,9 @@ fn parse_colr(stream: &mut IStream) -> AvifResult<ItemProperty> {
             // Section 7.2.1 of ICC.1:2010:
             //   The profile header is 128 bytes in length and contains 18 fields.
             // So an empty ICC profile is invalid.
-            return Err(AvifError::BmffParseFailed(format!(
+            return AvifError::bmff_parse_failed(format!(
                 "colr box contains 0 bytes of {color_type}"
-            )));
+            ));
         }
         // ICC_profile; // restricted ("rICC") or unrestricted ("prof") ICC profile
         return Ok(ItemProperty::ColorInformation(ColorInformation::Icc(
@@ -817,14 +1169,11 @@ fn parse_colr(stream: &mut IStream) -> AvifResult<ItemProperty> {
             matrix_coefficients: stream.read_u16()?.into(),
             ..Nclx::default()
         };
-        let mut bits = stream.sub_bit_stream(1)?;
         // unsigned int(1) full_range_flag;
-        nclx.yuv_range = if bits.read_bool()? { YuvRange::Full } else { YuvRange::Limited };
+        nclx.yuv_range = if stream.read_bool()? { YuvRange::Full } else { YuvRange::Limited };
         // unsigned int(7) reserved = 0;
-        if bits.read(7)? != 0 {
-            return Err(AvifError::BmffParseFailed(
-                "colr box contains invalid reserved bits".into(),
-            ));
+        if stream.read_bits(7)? != 0 {
+            return AvifError::bmff_parse_failed("colr box contains invalid reserved bits");
         }
         return Ok(ItemProperty::ColorInformation(ColorInformation::Nclx(nclx)));
     }
@@ -874,29 +1223,23 @@ fn parse_clap(stream: &mut IStream) -> AvifResult<ItemProperty> {
 
 fn parse_irot(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // Section 6.5.10.2 of ISO/IEC 23008-12.
-    let mut bits = stream.sub_bit_stream(1)?;
     // unsigned int (6) reserved = 0;
-    if bits.read(6)? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "invalid reserved bits in irot".into(),
-        ));
+    if stream.read_bits(6)? != 0 {
+        return AvifError::bmff_parse_failed("invalid reserved bits in irot");
     }
     // unsigned int (2) angle;
-    let angle = bits.read(2)? as u8;
+    let angle = stream.read_bits(2)? as u8;
     Ok(ItemProperty::ImageRotation(angle))
 }
 
 fn parse_imir(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // Section 6.5.12.1 of ISO/IEC 23008-12.
-    let mut bits = stream.sub_bit_stream(1)?;
     // unsigned int(7) reserved = 0;
-    if bits.read(7)? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "invalid reserved bits in imir".into(),
-        ));
+    if stream.read_bits(7)? != 0 {
+        return AvifError::bmff_parse_failed("invalid reserved bits in imir");
     }
     // unsigned int(1) axis;
-    let axis = bits.read(1)? as u8;
+    let axis = stream.read_bits(1)? as u8;
     Ok(ItemProperty::ImageMirror(axis))
 }
 
@@ -907,9 +1250,7 @@ fn parse_a1op(stream: &mut IStream) -> AvifResult<ItemProperty> {
     let op_index = stream.read_u8()?;
     if op_index > 31 {
         // 31 is AV1's maximum operating point value (operating_points_cnt_minus_1).
-        return Err(AvifError::BmffParseFailed(format!(
-            "Invalid op_index ({op_index}) in a1op"
-        )));
+        return AvifError::bmff_parse_failed(format!("Invalid op_index ({op_index}) in a1op"));
     }
     Ok(ItemProperty::OperatingPointSelector(op_index))
 }
@@ -924,24 +1265,19 @@ fn parse_lsel(stream: &mut IStream) -> AvifResult<ItemProperty> {
     //   The layer_id indicates the value of the spatial_id to render. The value shall be between 0
     //   and 3, or the special value 0xFFFF.
     if layer_id != 0xFFFF && layer_id >= 4 {
-        return Err(AvifError::BmffParseFailed(format!(
-            "Invalid layer_id ({layer_id}) in lsel"
-        )));
+        return AvifError::bmff_parse_failed(format!("Invalid layer_id ({layer_id}) in lsel"));
     }
     Ok(ItemProperty::LayerSelector(layer_id))
 }
 
 fn parse_a1lx(stream: &mut IStream) -> AvifResult<ItemProperty> {
     // https://aomediacodec.github.io/av1-avif/v1.1.0.html#layered-image-indexing-property-syntax
-    let mut bits = stream.sub_bit_stream(1)?;
     // unsigned int(7) reserved = 0;
-    if bits.read(7)? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Invalid reserved bits in a1lx".into(),
-        ));
+    if stream.read_bits(7)? != 0 {
+        return AvifError::bmff_parse_failed("Invalid reserved bits in a1lx");
     }
     // unsigned int(1) large_size;
-    let large_size = bits.read_bool()?;
+    let large_size = stream.read_bool()?;
     let mut layer_sizes: [usize; 3] = [0; 3];
     for layer_size in &mut layer_sizes {
         if large_size {
@@ -954,14 +1290,21 @@ fn parse_a1lx(stream: &mut IStream) -> AvifResult<ItemProperty> {
 }
 
 fn parse_clli(stream: &mut IStream) -> AvifResult<ItemProperty> {
-    // Section 12.1.6.2 of ISO/IEC 14496-12.
-    let clli = ContentLightLevelInformation {
-        // unsigned int(16) max_content_light_level
-        max_cll: stream.read_u16()?,
-        // unsigned int(16) max_pic_average_light_level
-        max_pall: stream.read_u16()?,
-    };
-    Ok(ItemProperty::ContentLightLevelInformation(clli))
+    Ok(ItemProperty::ContentLightLevelInformation(
+        ContentLightLevelInformation::parse(stream)?,
+    ))
+}
+
+impl ContentLightLevelInformation {
+    pub(crate) fn parse(stream: &mut IStream) -> AvifResult<ContentLightLevelInformation> {
+        // Section 12.1.6.2 of ISO/IEC 14496-12.
+        Ok(ContentLightLevelInformation {
+            // unsigned int(16) max_content_light_level
+            max_cll: stream.read_bits(16)? as u16,
+            // unsigned int(16) max_pic_average_light_level
+            max_pall: stream.read_bits(16)? as u16,
+        })
+    }
 }
 
 fn parse_ipco(stream: &mut IStream, is_track: bool) -> AvifResult<Vec<ItemProperty>> {
@@ -973,7 +1316,10 @@ fn parse_ipco(stream: &mut IStream, is_track: bool) -> AvifResult<Vec<ItemProper
         match header.box_type.as_str() {
             "ispe" => properties.push(parse_ispe(&mut sub_stream)?),
             "pixi" => properties.push(parse_pixi(&mut sub_stream)?),
+            "alpi" => properties.push(parse_alpi(&mut sub_stream)?),
             "av1C" => properties.push(parse_av1C(&mut sub_stream)?),
+            #[cfg(feature = "avm")]
+            "av2C" => properties.push(parse_av2C(&mut sub_stream)?),
             "colr" => properties.push(parse_colr(&mut sub_stream)?),
             "pasp" => properties.push(parse_pasp(&mut sub_stream)?),
             "auxC" if !is_track => properties.push(parse_auxC(&mut sub_stream)?),
@@ -987,6 +1333,8 @@ fn parse_ipco(stream: &mut IStream, is_track: bool) -> AvifResult<Vec<ItemProper
             "clli" => properties.push(parse_clli(&mut sub_stream)?),
             #[cfg(feature = "heic")]
             "hvcC" => properties.push(parse_hvcC(&mut sub_stream)?),
+            #[cfg(feature = "jpegxl")]
+            "hxlC" => properties.push(parse_hxlC(&mut sub_stream)?),
             _ => properties.push(ItemProperty::Unknown(header.box_type)),
         }
     }
@@ -1009,10 +1357,10 @@ fn parse_ipma(stream: &mut IStream) -> AvifResult<Vec<ItemPropertyAssociation>> 
             entry.item_id = stream.read_u32()?;
         }
         if entry.item_id == 0 {
-            return Err(AvifError::BmffParseFailed(format!(
+            return AvifError::bmff_parse_failed(format!(
                 "invalid item id ({}) in ipma",
                 entry.item_id
-            )));
+            ));
         }
         if !ipma.is_empty() {
             // ISO/IEC 23008-12, First edition, 2017-12, Section 9.3.1:
@@ -1021,23 +1369,26 @@ fn parse_ipma(stream: &mut IStream) -> AvifResult<Vec<ItemPropertyAssociation>> 
             //   ItemPropertyAssociation box.
             let previous_item_id = ipma.last().unwrap().item_id;
             if entry.item_id <= previous_item_id {
-                return Err(AvifError::BmffParseFailed(
-                    "ipma item ids are not ordered by increasing id".into(),
-                ));
+                return AvifError::bmff_parse_failed(
+                    "ipma item ids are not ordered by increasing id",
+                );
             }
         }
         // unsigned int(8) association_count;
         let association_count = stream.read_u8()?;
         for _j in 0..association_count {
-            let mut bits = stream.sub_bit_stream(if flags & 0x1 == 1 { 2 } else { 1 })?;
             // bit(1) essential;
-            let essential = bits.read_bool()?;
+            let essential = stream.read_bool()?;
             if flags & 0x1 == 1 {
                 // unsigned int(15) property_index;
-                entry.associations.push((bits.read(15)? as u16, essential));
+                entry
+                    .associations
+                    .push((stream.read_bits(15)? as u16, essential));
             } else {
                 //unsigned int(7) property_index;
-                entry.associations.push((bits.read(7)? as u16, essential));
+                entry
+                    .associations
+                    .push((stream.read_bits(7)? as u16, essential));
             }
         }
         ipma.push(entry);
@@ -1049,9 +1400,7 @@ fn parse_iprp(stream: &mut IStream) -> AvifResult<ItemPropertyBox> {
     // Section 8.11.14.2 of ISO/IEC 14496-12.
     let header = parse_header(stream, /*top_level=*/ false)?;
     if header.box_type != "ipco" {
-        return Err(AvifError::BmffParseFailed(
-            "First box in iprp is not ipco".into(),
-        ));
+        return AvifError::bmff_parse_failed("First box in iprp is not ipco");
     }
     let mut iprp = ItemPropertyBox::default();
     // Parse ipco box.
@@ -1063,9 +1412,7 @@ fn parse_iprp(stream: &mut IStream) -> AvifResult<ItemPropertyBox> {
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         if header.box_type != "ipma" {
-            return Err(AvifError::BmffParseFailed(
-                "Found non ipma box in iprp".into(),
-            ));
+            return AvifError::bmff_parse_failed("Found non ipma box in iprp");
         }
         let mut sub_stream = stream.sub_stream(&header.size)?;
         iprp.associations.append(&mut parse_ipma(&mut sub_stream)?);
@@ -1077,9 +1424,7 @@ fn parse_infe(stream: &mut IStream) -> AvifResult<ItemInfo> {
     // Section 8.11.6.2 of ISO/IEC 14496-12.
     let (version, _flags) = stream.read_version_and_flags()?;
     if version != 2 && version != 3 {
-        return Err(AvifError::BmffParseFailed(
-            "infe box version 2 or 3 expected.".into(),
-        ));
+        return AvifError::bmff_parse_failed("infe box version 2 or 3 expected.");
     }
 
     // TODO: check flags. ISO/IEC 23008-12:2017, Section 9.2 says:
@@ -1100,10 +1445,10 @@ fn parse_infe(stream: &mut IStream) -> AvifResult<ItemInfo> {
         entry.item_id = stream.read_u32()?;
     }
     if entry.item_id == 0 {
-        return Err(AvifError::BmffParseFailed(format!(
+        return AvifError::bmff_parse_failed(format!(
             "Invalid item id ({}) found in infe",
             entry.item_id
-        )));
+        ));
     }
     // unsigned int(16) item_protection_index;
     entry.item_protection_index = stream.read_u16()?;
@@ -1138,9 +1483,7 @@ fn parse_iinf(stream: &mut IStream) -> AvifResult<Vec<ItemInfo>> {
     for _i in 0..entry_count {
         let header = parse_header(stream, /*top_level=*/ false)?;
         if header.box_type != "infe" {
-            return Err(AvifError::BmffParseFailed(
-                "Found non infe box in iinf".into(),
-            ));
+            return AvifError::bmff_parse_failed("Found non infe box in iinf");
         }
         let mut sub_stream = stream.sub_stream(&header.size)?;
         iinf.push(parse_infe(&mut sub_stream)?);
@@ -1166,9 +1509,7 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
             stream.read_u32()?
         };
         if from_item_id == 0 {
-            return Err(AvifError::BmffParseFailed(
-                "invalid from_item_id (0) in iref".into(),
-            ));
+            return AvifError::bmff_parse_failed("invalid from_item_id (0) in iref");
         }
         // unsigned int(16) reference_count;
         let reference_count = stream.read_u16()?;
@@ -1181,9 +1522,7 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
                 stream.read_u32()?
             };
             if to_item_id == 0 {
-                return Err(AvifError::BmffParseFailed(
-                    "invalid to_item_id (0) in iref".into(),
-                ));
+                return AvifError::bmff_parse_failed("invalid to_item_id (0) in iref");
             }
             iref.push(ItemReference {
                 from_item_id,
@@ -1199,7 +1538,7 @@ fn parse_iref(stream: &mut IStream) -> AvifResult<Vec<ItemReference>> {
 fn parse_idat(stream: &mut IStream) -> AvifResult<Vec<u8>> {
     // Section 8.11.11.2 of ISO/IEC 14496-12.
     if !stream.has_bytes_left()? {
-        return Err(AvifError::BmffParseFailed("Invalid idat size (0)".into()));
+        return AvifError::bmff_parse_failed("Invalid idat size (0)");
     }
     let mut idat: Vec<u8> = Vec::with_capacity(stream.bytes_left()?);
     idat.extend_from_slice(stream.get_slice(stream.bytes_left()?)?);
@@ -1236,9 +1575,7 @@ fn parse_meta(stream: &mut IStream) -> AvifResult<MetaBox> {
     {
         let header = parse_header(stream, /*top_level=*/ false)?;
         if header.box_type != "hdlr" {
-            return Err(AvifError::BmffParseFailed(
-                "first box in meta is not hdlr".into(),
-            ));
+            return AvifError::bmff_parse_failed("first box in meta is not hdlr");
         }
         let handler_type = parse_hdlr(&mut stream.sub_stream(&header.size)?)?;
         if handler_type != "pict" {
@@ -1247,9 +1584,7 @@ fn parse_meta(stream: &mut IStream) -> AvifResult<MetaBox> {
             // https://aomediacodec.github.io/av1-avif/v1.1.0.html#image-sequences does not apply
             // because this function is only called for the MetaBox but it would work too:
             //   The track handler for an AV1 Image Sequence shall be pict.
-            return Err(AvifError::BmffParseFailed(
-                "Box[hdlr] handler_type is not 'pict'".into(),
-            ));
+            return AvifError::bmff_parse_failed("Box[hdlr] handler_type is not 'pict'");
         }
     }
 
@@ -1260,10 +1595,10 @@ fn parse_meta(stream: &mut IStream) -> AvifResult<MetaBox> {
         match header.box_type.as_str() {
             "hdlr" | "iloc" | "pitm" | "iprp" | "iinf" | "iref" | "idat" | "grpl" => {
                 if boxes_seen.contains(&header.box_type) {
-                    return Err(AvifError::BmffParseFailed(format!(
+                    return AvifError::bmff_parse_failed(format!(
                         "duplicate {} box in meta.",
                         header.box_type
-                    )));
+                    ));
                 }
                 boxes_seen.insert(header.box_type.clone());
             }
@@ -1296,9 +1631,7 @@ fn parse_tkhd(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
         track.id = stream.read_u32()?;
         // const unsigned int(32) reserved = 0;
         if stream.read_u32()? != 0 {
-            return Err(AvifError::BmffParseFailed(
-                "Invalid reserved bits in tkhd".into(),
-            ));
+            return AvifError::bmff_parse_failed("Invalid reserved bits in tkhd");
         }
         // unsigned int(64) duration;
         track.track_duration = stream.read_u64()?;
@@ -1311,23 +1644,17 @@ fn parse_tkhd(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
         track.id = stream.read_u32()?;
         // const unsigned int(32) reserved = 0;
         if stream.read_u32()? != 0 {
-            return Err(AvifError::BmffParseFailed(
-                "Invalid reserved bits in tkhd".into(),
-            ));
+            return AvifError::bmff_parse_failed("Invalid reserved bits in tkhd");
         }
         // unsigned int(32) duration;
         track.track_duration = stream.read_u32()? as u64;
     } else {
-        return Err(AvifError::BmffParseFailed(format!(
-            "unsupported version ({version}) in trak"
-        )));
+        return AvifError::bmff_parse_failed(format!("unsupported version ({version}) in trak"));
     }
 
     // const unsigned int(32)[2] reserved = 0;
     if stream.read_u32()? != 0 || stream.read_u32()? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Invalid reserved bits in tkhd".into(),
-        ));
+        return AvifError::bmff_parse_failed("Invalid reserved bits in tkhd");
     }
     // The following fields should be 0 but are ignored instead.
     // template int(16) layer = 0;
@@ -1338,9 +1665,7 @@ fn parse_tkhd(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     stream.skip(2)?;
     // const unsigned int(16) reserved = 0;
     if stream.read_u16()? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Invalid reserved bits in tkhd".into(),
-        ));
+        return AvifError::bmff_parse_failed("Invalid reserved bits in tkhd");
     }
     // template int(32)[9] matrix= { 0x00010000,0,0,0,0x00010000,0,0,0,0x40000000 }; // unity matrix
     stream.skip(4 * 9)?;
@@ -1375,22 +1700,17 @@ fn parse_mdhd(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
         // unsigned int(32) duration;
         track.media_duration = stream.read_u32()? as u64;
     } else {
-        return Err(AvifError::BmffParseFailed(format!(
-            "unsupported version ({version}) in mdhd"
-        )));
+        return AvifError::bmff_parse_failed(format!("unsupported version ({version}) in mdhd"));
     }
 
-    let mut bits = stream.sub_bit_stream(4)?;
     // bit(1) pad = 0;
-    if bits.read(1)? != 0 {
-        return Err(AvifError::BmffParseFailed(
-            "Invalid reserved bits in mdhd".into(),
-        ));
+    if stream.read_bits(1)? != 0 {
+        return AvifError::bmff_parse_failed("Invalid reserved bits in mdhd");
     }
     // unsigned int(5)[3] language; // ISO-639-2/T language code
-    bits.skip(5 * 3)?;
+    stream.skip_bits(5 * 3)?;
     // unsigned int(16) pre_defined = 0; ("Readers should expect any value")
-    bits.skip(2)?;
+    stream.skip_bits(16)?;
     Ok(())
 }
 
@@ -1434,20 +1754,16 @@ fn parse_stsc(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
         };
         if i == 0 {
             if stsc.first_chunk != 1 {
-                return Err(AvifError::BmffParseFailed(
-                    "stsc does not begin with chunk 1.".into(),
-                ));
+                return AvifError::bmff_parse_failed("stsc does not begin with chunk 1.");
             }
         } else if stsc.first_chunk <= sample_table.sample_to_chunk.last().unwrap().first_chunk {
-            return Err(AvifError::BmffParseFailed(
-                "stsc chunks are not strictly increasing.".into(),
-            ));
+            return AvifError::bmff_parse_failed("stsc chunks are not strictly increasing.");
         }
         if stsc.sample_description_index == 0 {
-            return Err(AvifError::BmffParseFailed(format!(
+            return AvifError::bmff_parse_failed(format!(
                 "sample_description_index is {} in stsc chunk.",
                 stsc.sample_description_index
-            )));
+            ));
         }
         sample_table.sample_to_chunk.push(stsc);
     }
@@ -1520,9 +1836,7 @@ fn parse_sample_entry(stream: &mut IStream, format: String) -> AvifResult<Sample
         || stream.read_u8()? != 0
         || stream.read_u8()? != 0
     {
-        return Err(AvifError::BmffParseFailed(
-            "Invalid reserved bits in SampleEntry of stsd".into(),
-        ));
+        return AvifError::bmff_parse_failed("Invalid reserved bits in SampleEntry of stsd");
     }
     // unsigned int(16) data_reference_index;
     stream.skip(2)?;
@@ -1544,9 +1858,9 @@ fn parse_sample_entry(stream: &mut IStream, format: String) -> AvifResult<Sample
         stream.skip(2)?;
         // const unsigned int(16) reserved = 0;
         if stream.read_u16()? != 0 {
-            return Err(AvifError::BmffParseFailed(
-                "Invalid reserved bits in VisualSampleEntry of stsd".into(),
-            ));
+            return AvifError::bmff_parse_failed(
+                "Invalid reserved bits in VisualSampleEntry of stsd",
+            );
         }
         // unsigned int(32) pre_defined[3] = 0;
         stream.skip(4 * 3)?;
@@ -1560,9 +1874,9 @@ fn parse_sample_entry(stream: &mut IStream, format: String) -> AvifResult<Sample
         stream.skip_u32()?;
         // const unsigned int(32) reserved = 0;
         if stream.read_u32()? != 0 {
-            return Err(AvifError::BmffParseFailed(
-                "Invalid reserved bits in VisualSampleEntry of stsd".into(),
-            ));
+            return AvifError::bmff_parse_failed(
+                "Invalid reserved bits in VisualSampleEntry of stsd",
+            );
         }
         // template unsigned int(16) frame_count;
         stream.skip(2)?;
@@ -1570,9 +1884,7 @@ fn parse_sample_entry(stream: &mut IStream, format: String) -> AvifResult<Sample
         stream.skip(32)?;
         // template unsigned int(16) depth = 0x0018;
         if stream.read_u16()? != 0x0018 {
-            return Err(AvifError::BmffParseFailed(
-                "Invalid depth in VisualSampleEntry of stsd".into(),
-            ));
+            return AvifError::bmff_parse_failed("Invalid depth in VisualSampleEntry of stsd");
         }
         // unsigned int(16) pre_defined = 0; ("Readers should expect any value")
         stream.skip(2)?;
@@ -1592,9 +1904,9 @@ fn parse_sample_entry(stream: &mut IStream, format: String) -> AvifResult<Sample
             .iter()
             .any(|p| matches!(p, ItemProperty::CodecConfiguration(_)))
         {
-            return Err(AvifError::BmffParseFailed(
-                "AV1SampleEntry must contain an AV1CodecConfigurationRecord".into(),
-            ));
+            return AvifError::bmff_parse_failed(
+                "AV1SampleEntry must contain an AV1CodecConfigurationRecord",
+            );
         }
     }
     Ok(sample_entry)
@@ -1606,9 +1918,7 @@ fn parse_stsd(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
     if version != 0 && version != 1 {
         // Section 8.5.2.3 of ISO/IEC 14496-12:
         //   version is set to zero. A version number of 1 shall be treated as a version of 0.
-        return Err(AvifError::BmffParseFailed(
-            "stsd box version 0 or 1 expected.".into(),
-        ));
+        return AvifError::bmff_parse_failed("stsd box version 0 or 1 expected.");
     }
     // unsigned int(32) entry_count;
     let entry_count = usize_from_u32(stream.read_u32()?)?;
@@ -1626,36 +1936,34 @@ fn parse_stsd(stream: &mut IStream, sample_table: &mut SampleTable) -> AvifResul
 fn parse_stbl(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     // Section 8.5.1.2 of ISO/IEC 14496-12.
     if track.sample_table.is_some() {
-        return Err(AvifError::BmffParseFailed(
-            "duplicate stbl for track.".into(),
-        ));
+        return AvifError::bmff_parse_failed("duplicate stbl for track.");
     }
     let mut sample_table = SampleTable::default();
     let mut boxes_seen: HashSet<String> = HashSet::with_hasher(NonRandomHasherState);
     while stream.has_bytes_left()? {
         let header = parse_header(stream, /*top_level=*/ false)?;
         if boxes_seen.contains(&header.box_type) {
-            return Err(AvifError::BmffParseFailed(format!(
+            return AvifError::bmff_parse_failed(format!(
                 "duplicate box in stbl: {}",
                 header.box_type
-            )));
+            ));
         }
         let mut skipped_box = false;
         let mut sub_stream = stream.sub_stream(&header.size)?;
         match header.box_type.as_str() {
             "stco" => {
                 if boxes_seen.contains("co64") {
-                    return Err(AvifError::BmffParseFailed(
-                        "exactly one of co64 or stco is allowed in stbl".into(),
-                    ));
+                    return AvifError::bmff_parse_failed(
+                        "exactly one of co64 or stco is allowed in stbl",
+                    );
                 }
                 parse_stco(&mut sub_stream, &mut sample_table, false)?;
             }
             "co64" => {
                 if boxes_seen.contains("stco") {
-                    return Err(AvifError::BmffParseFailed(
-                        "exactly one of co64 or stco is allowed in stbl".into(),
-                    ));
+                    return AvifError::bmff_parse_failed(
+                        "exactly one of co64 or stco is allowed in stbl",
+                    );
                 }
                 parse_stco(&mut sub_stream, &mut sample_table, true)?;
             }
@@ -1730,9 +2038,7 @@ fn parse_tref(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
 
 fn parse_elst(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     if track.elst_seen {
-        return Err(AvifError::BmffParseFailed(
-            "more than one elst box was found for track".into(),
-        ));
+        return AvifError::bmff_parse_failed("more than one elst box was found for track");
     }
     track.elst_seen = true;
 
@@ -1754,9 +2060,7 @@ fn parse_elst(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     // unsigned int(32) entry_count;
     let entry_count = stream.read_u32()?;
     if entry_count != 1 {
-        return Err(AvifError::BmffParseFailed(format!(
-            "elst has entry_count ({entry_count}) != 1"
-        )));
+        return AvifError::bmff_parse_failed(format!("elst has entry_count ({entry_count}) != 1"));
     }
 
     if version == 1 {
@@ -1770,9 +2074,7 @@ fn parse_elst(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
         // int(32) media_time;
         stream.skip(4)?;
     } else {
-        return Err(AvifError::BmffParseFailed(
-            "unsupported version in elst".into(),
-        ));
+        return AvifError::bmff_parse_failed("unsupported version in elst");
     }
     // int(16) media_rate_integer;
     stream.skip(2)?;
@@ -1780,9 +2082,7 @@ fn parse_elst(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     stream.skip(2)?;
 
     if track.segment_duration == 0 {
-        return Err(AvifError::BmffParseFailed(
-            "invalid value for segment_duration (0)".into(),
-        ));
+        return AvifError::bmff_parse_failed("invalid value for segment_duration (0)");
     }
     Ok(())
 }
@@ -1791,9 +2091,7 @@ fn parse_edts(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     if track.elst_seen {
         // This function always exits with track.elst_seen set to true. So it is sufficient to
         // check track.elst_seen to verify the uniqueness of the edts box.
-        return Err(AvifError::BmffParseFailed(
-            "multiple edts boxes found for track.".into(),
-        ));
+        return AvifError::bmff_parse_failed("multiple edts boxes found for track.");
     }
 
     // Section 8.6.5.2 of ISO/IEC 14496-12.
@@ -1806,9 +2104,7 @@ fn parse_edts(stream: &mut IStream, track: &mut Track) -> AvifResult<()> {
     }
 
     if !track.elst_seen {
-        return Err(AvifError::BmffParseFailed(
-            "elst box was not found in edts".into(),
-        ));
+        return AvifError::bmff_parse_failed("elst box was not found in edts");
     }
     Ok(())
 }
@@ -1823,9 +2119,7 @@ fn parse_trak(stream: &mut IStream) -> AvifResult<Track> {
         match header.box_type.as_str() {
             "tkhd" => {
                 if tkhd_seen {
-                    return Err(AvifError::BmffParseFailed(
-                        "trak box contains multiple tkhd boxes".into(),
-                    ));
+                    return AvifError::bmff_parse_failed("trak box contains multiple tkhd boxes");
                 }
                 parse_tkhd(&mut sub_stream, &mut track)?;
                 tkhd_seen = true;
@@ -1838,9 +2132,7 @@ fn parse_trak(stream: &mut IStream) -> AvifResult<Track> {
         }
     }
     if !tkhd_seen {
-        return Err(AvifError::BmffParseFailed(
-            "trak box did not contain a tkhd box".into(),
-        ));
+        return AvifError::bmff_parse_failed("trak box did not contain a tkhd box");
     }
     Ok(track)
 }
@@ -1854,17 +2146,13 @@ fn parse_moov(stream: &mut IStream) -> AvifResult<Vec<Track>> {
         if header.box_type == "trak" {
             let track = parse_trak(&mut sub_stream)?;
             if track.is_video_handler() && (track.width == 0 || track.height == 0) {
-                return Err(AvifError::BmffParseFailed(
-                    "invalid track dimensions".into(),
-                ));
+                return AvifError::bmff_parse_failed("invalid track dimensions");
             }
             tracks.push(track);
         }
     }
     if tracks.is_empty() {
-        return Err(AvifError::BmffParseFailed(
-            "moov box does not contain any tracks".into(),
-        ));
+        return AvifError::bmff_parse_failed("moov box does not contain any tracks");
     }
     Ok(tracks)
 }
@@ -1872,6 +2160,7 @@ fn parse_moov(stream: &mut IStream) -> AvifResult<Vec<Track>> {
 pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
     let mut ftyp: Option<FileTypeBox> = None;
     let mut meta: Option<MetaBox> = None;
+    let mut seen_mini = false;
     let mut tracks: Option<Vec<Track>> = None;
     let mut parse_offset: u64 = 0;
     loop {
@@ -1889,15 +2178,15 @@ pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
 
         // Read the rest of the box if necessary.
         match header.box_type.as_str() {
-            "ftyp" | "meta" | "moov" => {
+            "ftyp" | "meta" | "moov" | "mini" => {
                 if ftyp.is_none() && header.box_type != "ftyp" {
                     // Section 6.3.4 of ISO/IEC 14496-12:
                     //   The FileTypeBox shall occur before any variable-length box. Only a
                     //   fixed-size box such as a file signature, if required, may precede it.
-                    return Err(AvifError::BmffParseFailed(format!(
+                    return AvifError::bmff_parse_failed(format!(
                         "expected ftyp box. found {}.",
                         header.box_type,
-                    )));
+                    ));
                 }
                 let box_data = match header.size {
                     BoxSize::UntilEndOfStream => io.read(parse_offset, usize::MAX)?,
@@ -1907,19 +2196,39 @@ pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
                 match header.box_type.as_str() {
                     "ftyp" => {
                         ftyp = Some(parse_ftyp(&mut box_stream)?);
-                        if !ftyp.unwrap_ref().is_avif() {
-                            return Err(AvifError::InvalidFtyp);
+                        if !ftyp.unwrap_ref().is_supported() {
+                            return AvifError::invalid_ftyp();
                         }
                     }
                     "meta" => meta = Some(parse_meta(&mut box_stream)?),
                     "moov" => tracks = Some(parse_moov(&mut box_stream)?),
+                    "mini" => {
+                        seen_mini = true;
+                        // The MinimizedImageBox is mapped to a virtually
+                        // reconstructed MetaBox.
+                        let offset = parse_offset as usize;
+                        meta = Some(parser::mini::parse_mini(&mut box_stream, offset)?);
+                        if meta.unwrap_ref().iinf.iter().any(|i| i.item_type == "tmap") {
+                            // Decoder::parse() requires the 'tmap' brand to
+                            // be registered for the tone mapping derived
+                            // image item to be parsed.
+                            ftyp.unwrap_mut().compatible_brands.push("tmap".into());
+                        }
+                    }
                     _ => {} // Not reached.
                 }
                 if ftyp.is_some() {
                     let ftyp = ftyp.unwrap_ref();
-                    if (!ftyp.needs_meta() || meta.is_some())
-                        && (!ftyp.needs_moov() || tracks.is_some())
+                    let mut enough_information = true;
+                    if ftyp.needs_mini() && !seen_mini {
+                        enough_information = false;
+                    }
+                    if (ftyp.needs_meta() && meta.is_none())
+                        || (ftyp.needs_moov() && tracks.is_none())
                     {
+                        enough_information = false;
+                    }
+                    if enough_information {
                         // Enough information has been parsed to consider parse a success.
                         break;
                     }
@@ -1936,11 +2245,17 @@ pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
             .ok_or(AvifError::BmffParseFailed("invalid parse offset".into()))?;
     }
     if ftyp.is_none() {
-        return Err(AvifError::InvalidFtyp);
+        return AvifError::invalid_ftyp();
     }
     let ftyp = ftyp.unwrap();
-    if (ftyp.needs_meta() && meta.is_none()) || (ftyp.needs_moov() && tracks.is_none()) {
-        return Err(AvifError::TruncatedData);
+    if ftyp.needs_mini() && (ftyp.needs_meta() || ftyp.needs_moov()) {
+        return AvifError::invalid_ftyp();
+    }
+    if (ftyp.needs_meta() && meta.is_none())
+        || (ftyp.needs_moov() && tracks.is_none())
+        || (ftyp.needs_mini() && !seen_mini)
+    {
+        return AvifError::truncated_data();
     }
     Ok(AvifBoxes {
         ftyp,
@@ -1971,7 +2286,7 @@ pub(crate) fn peek_compatible_file_type(data: &[u8]) -> AvifResult<bool> {
         let mut header_stream = stream.sub_stream(&header.size)?;
         parse_ftyp(&mut header_stream)?
     };
-    Ok(ftyp.is_avif())
+    Ok(ftyp.is_supported())
 }
 
 pub(crate) fn parse_tmap(stream: &mut IStream) -> AvifResult<GainMapMetadata> {
@@ -1980,26 +2295,25 @@ pub(crate) fn parse_tmap(stream: &mut IStream) -> AvifResult<GainMapMetadata> {
     // unsigned int(8) version = 0;
     let version = stream.read_u8()?;
     if version != 0 {
-        return Err(AvifError::NotImplemented);
+        return AvifError::not_implemented();
     }
     // unsigned int(16) minimum_version;
     let minimum_version = stream.read_u16()?;
     let supported_version = 0;
     if minimum_version > supported_version {
-        return Err(AvifError::NotImplemented);
+        return AvifError::not_implemented();
     }
     // unsigned int(16) writer_version;
     let writer_version = stream.read_u16()?;
 
     let mut metadata = GainMapMetadata::default();
-    let mut bits = stream.sub_bit_stream(1)?;
     // unsigned int(1) is_multichannel;
-    let is_multichannel = bits.read_bool()?;
+    let is_multichannel = stream.read_bool()?;
     let channel_count = if is_multichannel { 3 } else { 1 };
     // unsigned int(1) use_base_colour_space;
-    metadata.use_base_color_space = bits.read_bool()?;
+    metadata.use_base_color_space = stream.read_bool()?;
     // unsigned int(6) reserved;
-    bits.skip(6)?;
+    stream.skip_bits(6)?;
 
     // unsigned int(32) base_hdr_headroom_numerator;
     // unsigned int(32) base_hdr_headroom_denominator;
@@ -2034,26 +2348,22 @@ pub(crate) fn parse_tmap(stream: &mut IStream) -> AvifResult<GainMapMetadata> {
         metadata.alternate_offset[i] = metadata.alternate_offset[0];
     }
     if writer_version <= supported_version && stream.has_bytes_left()? {
-        return Err(AvifError::InvalidToneMappedImage(
-            "invalid trailing bytes in tmap box".into(),
-        ));
+        return AvifError::invalid_tone_mapped_image("invalid trailing bytes in tmap box");
     }
     metadata.is_valid()?;
     Ok(metadata)
 }
 
-#[cfg(feature = "sample_transform")]
 pub(crate) fn parse_sato(stream: &mut IStream, num_inputs: usize) -> AvifResult<SampleTransform> {
-    let mut bits = stream.sub_bit_stream(1)?;
     // unsigned int(2) version = 0;
-    let version = bits.read(2)?;
+    let version = stream.read_bits(2)?;
     if version != 0 {
-        return Err(AvifError::NotImplemented);
+        return AvifError::not_implemented();
     }
     // unsigned int(4) flags;
-    let _reserved = bits.read(4)?;
+    let _reserved = stream.read_bits(4)?;
     // unsigned int(2) bit_depth; // Enum signaling signed 8, 16, 32 or 64-bit.
-    let bit_depth = 1 << (bits.read(2)? + 3);
+    let bit_depth = 1 << (stream.read_bits(2)? + 3);
     let bytes = bit_depth / 8;
 
     // unsigned int(8) token_count;
@@ -2075,16 +2385,14 @@ pub(crate) fn parse_sato(stream: &mut IStream, num_inputs: usize) -> AvifResult<
             1..=32 => {
                 let source_item_idx = usize_from_u8(token - 1)?;
                 if source_item_idx >= num_inputs {
-                    return Err(AvifError::InvalidImageGrid(
-                        "invalid item reference in sato".into(),
-                    ));
+                    return AvifError::invalid_image_grid("invalid item reference in sato");
                 }
                 SampleTransformToken::ImageItem(source_item_idx)
             }
             64 => SampleTransformToken::UnaryOp(SampleTransformUnaryOp::Negation),
             65 => SampleTransformToken::UnaryOp(SampleTransformUnaryOp::Absolute),
             66 => SampleTransformToken::UnaryOp(SampleTransformUnaryOp::Not),
-            67 => SampleTransformToken::UnaryOp(SampleTransformUnaryOp::BSR),
+            67 => SampleTransformToken::UnaryOp(SampleTransformUnaryOp::Bsr),
             128 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Sum),
             129 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Difference),
             130 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Product),
@@ -2095,23 +2403,16 @@ pub(crate) fn parse_sato(stream: &mut IStream, num_inputs: usize) -> AvifResult<
             135 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Pow),
             136 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Min),
             137 => SampleTransformToken::BinaryOp(SampleTransformBinaryOp::Max),
-            _ => return Err(AvifError::InvalidImageGrid("invalid token in sato".into())),
+            _ => return AvifError::invalid_image_grid("invalid token in sato"),
         };
         tokens.push(sato_token);
     }
 
     if stream.has_bytes_left()? {
-        return Err(AvifError::InvalidImageGrid(
-            "found unknown extra bytes in the sato box".into(),
-        ));
+        return AvifError::invalid_image_grid("found unknown extra bytes in the sato box");
     }
 
     SampleTransform::create_from(bit_depth, num_inputs, tokens)
-}
-
-#[cfg(not(feature = "sample_transform"))]
-pub(crate) fn parse_sato(_stream: &mut IStream, _num_inputs: usize) -> AvifResult<SampleTransform> {
-    Ok(SampleTransform::default())
 }
 
 #[cfg(test)]

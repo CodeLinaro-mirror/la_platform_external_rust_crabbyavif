@@ -14,12 +14,14 @@
 
 use crate::codecs::Decoder;
 use crate::codecs::DecoderConfig;
-use crate::decoder::CodecChoice;
+use crate::decoder::item::Item;
+use crate::decoder::CompressionFormat;
 use crate::decoder::GridImageHelper;
 use crate::image::Image;
 use crate::image::YuvRange;
 use crate::internal_utils::stream::IStream;
 use crate::internal_utils::*;
+use crate::parser::mp4box::CodecConfiguration;
 use crate::utils::pixels::*;
 use crate::*;
 
@@ -28,6 +30,11 @@ use ndk_sys::bindings::*;
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::ptr;
+use std::sync::mpsc::channel;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::TryRecvError;
+use std::thread;
 
 #[cfg(android_soong)]
 include!(concat!(env!("OUT_DIR"), "/mediaimage2_bindgen.rs"));
@@ -289,32 +296,37 @@ enum CodecInitializer {
 
 #[cfg(android_soong)]
 fn prefer_hardware_decoder(config: &DecoderConfig) -> bool {
-    let prefer_hw = rustutils::system_properties::read_bool(
+    let prefer_hw = rustutils::android::system_properties::read_bool(
         "media.stagefright.thumbnail.prefer_hw_codecs",
         false,
     )
     .unwrap_or(false);
-    if config.codec_config.is_avif() {
-        // We will return true when all of the below conditions are true:
-        // 1) prefer_hw is true.
-        // 2) category is not Alpha and category is not Gainmap. We do not prefer hardware for
-        //    decoding these categories since they generally tend to be monochrome images and using
-        //    hardware for that is unreliable.
-        // 3) profile is 0. As of Sep 2024, there are no AV1 hardware decoders that support
-        //    anything other than profile 0.
-        // 4) depth is 8. Since we query for decoder simply by mime type, there is no way to know
-        //    if an AV1 hardware decoder supports 10-bit or not.
-        prefer_hw
-            && config.category != Category::Alpha
-            && config.category != Category::Gainmap
-            && config.codec_config.profile() == 0
-            && config.codec_config.depth() == 8
-    } else {
-        // We will return true when one of the following conditions are true:
-        // 1) prefer_hw is true.
-        // 2) depth is greater than 8. As of Nov 2024, the default HEVC software decoder on Android
-        //    only supports 8-bit images.
-        prefer_hw || config.depth > 8
+    match &config.codec_config {
+        CodecConfiguration::Av1(av1_codec_configuration) => {
+            // We will return true when all of the below conditions are true:
+            // 1) prefer_hw is true.
+            // 2) category is not Alpha and category is not Gainmap. We do not prefer hardware for
+            //    decoding these categories since they generally tend to be monochrome images and using
+            //    hardware for that is unreliable.
+            // 3) profile is 0. As of Sep 2024, there are no AV1 hardware decoders that support
+            //    anything other than profile 0.
+            // 4) depth is 8. Since we query for decoder simply by mime type, there is no way to know
+            //    if an AV1 hardware decoder supports 10-bit or not.
+            prefer_hw
+                && config.category != Category::Alpha
+                && config.category != Category::Gainmap
+                && config.codec_config.profile() == 0
+                && av1_codec_configuration.depth() == 8
+        }
+        CodecConfiguration::Hevc(_) => {
+            // We will return true when one of the following conditions are true:
+            // 1) prefer_hw is true.
+            // 2) depth is greater than 8. As of Nov 2024, the default HEVC software decoder on Android
+            //    only supports 8-bit images.
+            prefer_hw || config.depth > 8
+        }
+        #[cfg(feature = "jpegxl")]
+        CodecConfiguration::JpegXl(_) => unreachable!(),
     }
 }
 
@@ -323,7 +335,7 @@ fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
     {
         // Use a specific decoder if it is requested.
         if let Ok(Some(decoder)) =
-            rustutils::system_properties::read("media.crabbyavif.debug.decoder")
+            rustutils::android::system_properties::read("media.crabbyavif.debug.decoder")
         {
             if !decoder.is_empty() {
                 return vec![CodecInitializer::ByName(decoder)];
@@ -331,45 +343,35 @@ fn get_codec_initializers(config: &DecoderConfig) -> Vec<CodecInitializer> {
         }
     }
     let dav1d = String::from("c2.android.av1-dav1d.decoder");
-    let gav1 = String::from("c2.android.av1.decoder");
     let hevc = String::from("c2.android.hevc.decoder");
-    // As of Sep 2024, c2.android.av1.decoder is the only known decoder to support 12-bit AV1. So
-    // prefer that for 12 bit images.
-    let prefer_gav1 = config.depth == 12;
-    let is_avif = config.codec_config.is_avif();
-    let mime_type = if is_avif { MediaCodec::AV1_MIME } else { MediaCodec::HEVC_MIME };
+    let mime_type = match config.codec_config.compression_format() {
+        CompressionFormat::Avif => MediaCodec::AV1_MIME,
+        CompressionFormat::Heic => MediaCodec::HEVC_MIME,
+        #[cfg(feature = "jpegxl")]
+        CompressionFormat::JpegXl => unreachable!(),
+    };
     let prefer_hw = false;
     #[cfg(android_soong)]
     let prefer_hw = prefer_hardware_decoder(config);
-    match (prefer_hw, is_avif, prefer_gav1) {
-        (true, false, _) => vec![
+    match (prefer_hw, config.codec_config.compression_format()) {
+        (true, CompressionFormat::Heic) => vec![
             CodecInitializer::ByMimeType(mime_type.to_string()),
             CodecInitializer::ByName(hevc),
         ],
-        (false, false, _) => vec![
+        (false, CompressionFormat::Heic) => vec![
             CodecInitializer::ByName(hevc),
             CodecInitializer::ByMimeType(mime_type.to_string()),
         ],
-        (true, true, true) => vec![
-            CodecInitializer::ByName(gav1),
+        (true, CompressionFormat::Avif) => vec![
             CodecInitializer::ByMimeType(mime_type.to_string()),
             CodecInitializer::ByName(dav1d),
         ],
-        (true, true, false) => vec![
-            CodecInitializer::ByMimeType(mime_type.to_string()),
-            CodecInitializer::ByName(dav1d),
-            CodecInitializer::ByName(gav1),
-        ],
-        (false, true, true) => vec![
-            CodecInitializer::ByName(gav1),
+        (false, CompressionFormat::Avif) => vec![
             CodecInitializer::ByName(dav1d),
             CodecInitializer::ByMimeType(mime_type.to_string()),
         ],
-        (false, true, false) => vec![
-            CodecInitializer::ByName(dav1d),
-            CodecInitializer::ByName(gav1),
-            CodecInitializer::ByMimeType(mime_type.to_string()),
-        ],
+        #[cfg(feature = "jpegxl")]
+        (_, CompressionFormat::JpegXl) => unreachable!(),
     }
 }
 
@@ -383,6 +385,9 @@ pub struct MediaCodec {
     codec_initializers: Vec<CodecInitializer>,
 }
 
+struct MediaCodecThreadWrapper(*mut AMediaCodec);
+unsafe impl Send for MediaCodecThreadWrapper {}
+
 impl MediaCodec {
     const AV1_MIME: &str = "video/av01";
     const HEVC_MIME: &str = "video/hevc";
@@ -392,16 +397,21 @@ impl MediaCodec {
     fn initialize_impl(&mut self, low_latency: bool) -> AvifResult<()> {
         let config = self.config.unwrap_ref();
         if self.codec_index >= self.codec_initializers.len() {
-            return Err(AvifError::NoCodecAvailable);
+            return AvifError::no_codec_available();
         }
         let format = unsafe { AMediaFormat_new() };
         if format.is_null() {
-            return Err(AvifError::UnknownError("".into()));
+            return AvifError::unknown_error("");
         }
         c_str!(
             mime_type,
             mime_type_tmp,
-            if config.codec_config.is_avif() { Self::AV1_MIME } else { Self::HEVC_MIME }
+            match config.codec_config.compression_format() {
+                CompressionFormat::Avif => Self::AV1_MIME,
+                CompressionFormat::Heic => Self::HEVC_MIME,
+                #[cfg(feature = "jpegxl")]
+                CompressionFormat::JpegXl => unreachable!(),
+            }
         );
         unsafe {
             AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime_type);
@@ -460,7 +470,7 @@ impl MediaCodec {
         };
         if codec.is_null() {
             unsafe { AMediaFormat_delete(format) };
-            return Err(AvifError::NoCodecAvailable);
+            return AvifError::no_codec_available();
         }
         let status =
             unsafe { AMediaCodec_configure(codec, format, ptr::null_mut(), ptr::null_mut(), 0) };
@@ -469,7 +479,7 @@ impl MediaCodec {
                 AMediaCodec_delete(codec);
                 AMediaFormat_delete(format);
             }
-            return Err(AvifError::NoCodecAvailable);
+            return AvifError::no_codec_available();
         }
         let status = unsafe { AMediaCodec_start(codec) };
         if status != media_status_t_AMEDIA_OK {
@@ -477,7 +487,7 @@ impl MediaCodec {
                 AMediaCodec_delete(codec);
                 AMediaFormat_delete(format);
             }
-            return Err(AvifError::NoCodecAvailable);
+            return AvifError::no_codec_available();
         }
         self.codec = Some(codec);
         Ok(())
@@ -490,7 +500,7 @@ impl MediaCodec {
         category: Category,
     ) -> AvifResult<()> {
         if self.format.is_none() {
-            return Err(AvifError::UnknownError("format is none".into()));
+            return AvifError::unknown_error("format is none");
         }
         let format = self.format.unwrap_ref();
         image.width = format.width()? as u32;
@@ -550,12 +560,12 @@ impl MediaCodec {
                             )
                         } != 0
                         {
-                            return Err(AvifError::ReformatFailed);
+                            return AvifError::reformat_failed();
                         }
                     }
                     #[cfg(not(feature = "libyuv"))]
                     {
-                        return Err(AvifError::NotImplemented);
+                        return AvifError::not_implemented();
                     }
                 } else {
                     for i in 0usize..3 {
@@ -585,7 +595,22 @@ impl MediaCodec {
     }
 
     fn enqueue_payload(&self, input_index: isize, payload: &[u8], flags: u32) -> AvifResult<()> {
-        let codec = self.codec.unwrap();
+        Self::enqueue_payload_impl(
+            self.codec.unwrap(),
+            input_index,
+            payload,
+            flags,
+            &self.config.unwrap_ref().codec_config,
+        )
+    }
+
+    fn enqueue_payload_impl(
+        codec: *mut AMediaCodec,
+        input_index: isize,
+        payload: &[u8],
+        flags: u32,
+        codec_config: &CodecConfiguration,
+    ) -> AvifResult<()> {
         let mut input_buffer_size: usize = 0;
         let input_buffer = unsafe {
             AMediaCodec_getInputBuffer(
@@ -595,20 +620,20 @@ impl MediaCodec {
             )
         };
         if input_buffer.is_null() {
-            return Err(AvifError::UnknownError(format!(
+            return AvifError::unknown_error(format!(
                 "input buffer at index {input_index} was null"
-            )));
+            ));
         }
-        let hevc_whole_nal_units = self.hevc_whole_nal_units(payload)?;
+        let hevc_whole_nal_units = Self::hevc_whole_nal_units(payload, codec_config)?;
         let codec_payload = match &hevc_whole_nal_units {
             Some(hevc_payload) => hevc_payload,
             None => payload,
         };
         if input_buffer_size < codec_payload.len() {
-            return Err(AvifError::UnknownError(format!(
+            return AvifError::unknown_error(format!(
                 "input buffer (size {input_buffer_size}) was not big enough. required size: {}",
                 codec_payload.len()
-            )));
+            ));
         }
         unsafe {
             ptr::copy_nonoverlapping(codec_payload.as_ptr(), input_buffer, codec_payload.len());
@@ -622,7 +647,7 @@ impl MediaCodec {
                 flags,
             ) != media_status_t_AMEDIA_OK
             {
-                return Err(AvifError::UnknownError("".into()));
+                return AvifError::unknown_error("");
             }
         }
         Ok(())
@@ -634,6 +659,7 @@ impl MediaCodec {
         _spatial_id: u8,
         image: &mut Image,
         category: Category,
+        signal_eos: bool,
     ) -> AvifResult<()> {
         if self.codec.is_none() {
             self.initialize_impl(/*low_latency=*/ true)?;
@@ -651,14 +677,16 @@ impl MediaCodec {
                 retry_count += 1;
                 let input_index = AMediaCodec_dequeueInputBuffer(codec, Self::TIMEOUT as _);
                 if input_index >= 0 {
-                    self.enqueue_payload(input_index, payload, 0)?;
+                    self.enqueue_payload(
+                        input_index,
+                        payload,
+                        if signal_eos { AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM as _ } else { 0 },
+                    )?;
                     break;
                 } else if input_index == AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
                     continue;
                 } else {
-                    return Err(AvifError::UnknownError(format!(
-                        "got input index < 0: {input_index}"
-                    )));
+                    return AvifError::unknown_error(format!("got input index < 0: {input_index}"));
                 }
             }
         }
@@ -681,7 +709,7 @@ impl MediaCodec {
                         &mut buffer_size as *mut _,
                     );
                     if output_buffer.is_null() {
-                        return Err(AvifError::UnknownError("output buffer is null".into()));
+                        return AvifError::unknown_error("output buffer is null");
                     }
                     buffer = Some(output_buffer);
                     self.output_buffer_index = Some(usize_from_isize(output_index)?);
@@ -691,25 +719,134 @@ impl MediaCodec {
                 } else if output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
                     let format = AMediaCodec_getOutputFormat(codec);
                     if format.is_null() {
-                        return Err(AvifError::UnknownError("output format was null".into()));
+                        return AvifError::unknown_error("output format was null");
                     }
                     self.format = Some(MediaFormat { format });
                     continue;
                 } else if output_index == AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
                     continue;
                 } else {
-                    return Err(AvifError::UnknownError(format!(
+                    return AvifError::unknown_error(format!(
                         "mediacodec dequeue_output_buffer failed: {output_index}"
-                    )));
+                    ));
                 }
             }
         }
         if buffer.is_none() {
-            return Err(AvifError::UnknownError(
-                "did not get buffer from mediacodec".into(),
-            ));
+            return AvifError::unknown_error("did not get buffer from mediacodec");
         }
         self.output_buffer_to_image(buffer.unwrap(), image, category)?;
+        Ok(())
+    }
+
+    fn enqueue_payloads(
+        codec: MediaCodecThreadWrapper,
+        payloads: Vec<Vec<u8>>,
+        codec_config: CodecConfiguration,
+        tx: Sender<()>,
+        rx: Receiver<()>,
+    ) -> AvifResult<()> {
+        let mut payloads_iter = payloads.iter().peekable();
+        let codec = codec.0;
+        // Try to enqueue input frames to the codec until one of the following conditions is met:
+        // 1) All frames have been enqueued.
+        // 2) The main thread sent us a signal to exit.
+        // 3) If enqueueing a frame caused a fatal error.
+        while payloads_iter.peek().is_some() {
+            let input_index = unsafe { AMediaCodec_dequeueInputBuffer(codec, 0) };
+            if input_index >= 0 {
+                let payload = payloads_iter.next().unwrap();
+                let res = Self::enqueue_payload_impl(
+                    codec,
+                    input_index,
+                    payload,
+                    if payloads_iter.peek().is_some() {
+                        0
+                    } else {
+                        AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM as u32
+                    },
+                    &codec_config,
+                );
+                if res.is_err() {
+                    let _ = tx.send(());
+                    return res;
+                }
+            }
+            match rx.try_recv() {
+                Ok(_) | Err(TryRecvError::Disconnected) => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn dequeue_frames(
+        &mut self,
+        grid_image_helper: &mut GridImageHelper,
+        rx: Receiver<()>,
+    ) -> AvifResult<()> {
+        let mut retry_count = 0;
+        let codec = self.codec.unwrap();
+        while !grid_image_helper.is_grid_complete()? {
+            if rx.try_recv().is_ok() {
+                return AvifError::unknown_error("input thread error");
+            }
+            let mut buffer_info = AMediaCodecBufferInfo::default();
+            // # Safety: Calling a C function with valid parameters.
+            let output_index = unsafe {
+                AMediaCodec_dequeueOutputBuffer(
+                    codec,
+                    &mut buffer_info as *mut _,
+                    Self::TIMEOUT as _,
+                )
+            };
+            if output_index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED as isize {
+                // Do nothing.
+            } else if output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
+                // # Safety: Calling a C function with valid parameters.
+                let format = unsafe { AMediaCodec_getOutputFormat(codec) };
+                if format.is_null() {
+                    return AvifError::unknown_error("output format was null");
+                }
+                self.format = Some(MediaFormat { format });
+            } else if output_index == AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
+                retry_count += 1;
+                if retry_count >= Self::MAX_RETRIES {
+                    return AvifError::unknown_error("output format was null");
+                }
+            } else if output_index < 0 {
+                return AvifError::unknown_error("");
+            } else {
+                let mut buffer_size: usize = 0;
+                // # Safety: Calling a C function with valid parameters.
+                let output_buffer = unsafe {
+                    AMediaCodec_getOutputBuffer(
+                        codec,
+                        output_index as usize,
+                        &mut buffer_size as *mut _,
+                    )
+                };
+                if output_buffer.is_null() {
+                    return AvifError::unknown_error("output buffer is null");
+                }
+                let mut cell_image = Image::default();
+                self.output_buffer_to_image(
+                    output_buffer,
+                    &mut cell_image,
+                    grid_image_helper.category,
+                )?;
+                grid_image_helper.copy_from_cell_image(&mut cell_image)?;
+                if !grid_image_helper.is_grid_complete()? {
+                    // The last output buffer will be released when the codec is dropped.
+                    // # Safety: Calling a C function with valid parameters.
+                    unsafe {
+                        AMediaCodec_releaseOutputBuffer(codec, output_index as _, false);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -721,84 +858,37 @@ impl MediaCodec {
         if self.codec.is_none() {
             self.initialize_impl(/*low_latency=*/ false)?;
         }
-        let codec = self.codec.unwrap();
-        let mut retry_count = 0;
-        let mut payloads_iter = payloads.iter().peekable();
-        unsafe {
-            while !grid_image_helper.is_grid_complete()? {
-                // Queue as many inputs as we possibly can, then block on dequeuing outputs. After
-                // getting each output, come back and queue the inputs again to keep the decoder as
-                // busy as possible.
-                while payloads_iter.peek().is_some() {
-                    let input_index = AMediaCodec_dequeueInputBuffer(codec, 0);
-                    if input_index < 0 {
-                        if retry_count >= Self::MAX_RETRIES {
-                            return Err(AvifError::UnknownError("max retries exceeded".into()));
-                        }
-                        break;
-                    }
-                    let payload = payloads_iter.next().unwrap();
-                    self.enqueue_payload(
-                        input_index,
-                        payload,
-                        if payloads_iter.peek().is_some() {
-                            0
-                        } else {
-                            AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM as u32
-                        },
-                    )?;
-                }
-                loop {
-                    let mut buffer_info = AMediaCodecBufferInfo::default();
-                    let output_index = AMediaCodec_dequeueOutputBuffer(
-                        codec,
-                        &mut buffer_info as *mut _,
-                        Self::TIMEOUT as _,
-                    );
-                    if output_index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED as isize {
-                        continue;
-                    } else if output_index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
-                        let format = AMediaCodec_getOutputFormat(codec);
-                        if format.is_null() {
-                            return Err(AvifError::UnknownError("output format was null".into()));
-                        }
-                        self.format = Some(MediaFormat { format });
-                        continue;
-                    } else if output_index == AMEDIACODEC_INFO_TRY_AGAIN_LATER as isize {
-                        retry_count += 1;
-                        if retry_count >= Self::MAX_RETRIES {
-                            return Err(AvifError::UnknownError("max retries exceeded".into()));
-                        }
-                        break;
-                    } else if output_index < 0 {
-                        return Err(AvifError::UnknownError("".into()));
-                    } else {
-                        let mut buffer_size: usize = 0;
-                        let output_buffer = AMediaCodec_getOutputBuffer(
-                            codec,
-                            usize_from_isize(output_index)?,
-                            &mut buffer_size as *mut _,
-                        );
-                        if output_buffer.is_null() {
-                            return Err(AvifError::UnknownError("output buffer is null".into()));
-                        }
-                        let mut cell_image = Image::default();
-                        self.output_buffer_to_image(
-                            output_buffer,
-                            &mut cell_image,
-                            grid_image_helper.category,
-                        )?;
-                        grid_image_helper.copy_from_cell_image(&mut cell_image)?;
-                        if !grid_image_helper.is_grid_complete()? {
-                            // The last output buffer will be released when the codec is dropped.
-                            AMediaCodec_releaseOutputBuffer(codec, output_index as _, false);
-                        }
-                        break;
-                    }
-                }
+
+        let (enqueue_to_dequeue_tx, enqueue_to_dequeue_rx) = channel::<()>();
+        let (dequeue_to_enqueue_tx, dequeue_to_enqueue_rx) = channel::<()>();
+
+        // Create a thread to enqueue the input frames.
+        let codec_config = self.config.unwrap_ref().codec_config.clone();
+        let codec = MediaCodecThreadWrapper(self.codec.unwrap());
+        let payloads_vec = payloads.to_vec();
+        let enqueue_payloads_thread = thread::spawn(|| {
+            Self::enqueue_payloads(
+                codec,
+                payloads_vec,
+                codec_config,
+                enqueue_to_dequeue_tx,
+                dequeue_to_enqueue_rx,
+            )
+        });
+
+        // Dequeue all the output frames.
+        match self.dequeue_frames(grid_image_helper, enqueue_to_dequeue_rx) {
+            Ok(_) => enqueue_payloads_thread
+                .join()
+                .unwrap_or(Err(AvifError::UnknownError("".into()))),
+            Err(err) => {
+                let _ = dequeue_to_enqueue_tx.send(());
+                enqueue_payloads_thread
+                    .join()
+                    .or(Err(AvifError::UnknownError("".into())))??;
+                Err(err)
             }
         }
-        Ok(())
     }
 
     fn drop_impl(&mut self) {
@@ -842,9 +932,11 @@ impl Decoder for MediaCodec {
         spatial_id: u8,
         image: &mut Image,
         category: Category,
+        _item: Option<&Item>,
+        signal_eos: bool,
     ) -> AvifResult<()> {
         while self.codec_index < self.codec_initializers.len() {
-            let res = self.get_next_image_impl(payload, spatial_id, image, category);
+            let res = self.get_next_image_impl(payload, spatial_id, image, category, signal_eos);
             if res.is_ok() {
                 return Ok(());
             }
@@ -852,9 +944,7 @@ impl Decoder for MediaCodec {
             self.drop_impl();
             self.codec_index += 1;
         }
-        Err(AvifError::UnknownError(
-            "all the codecs failed to extract an image".into(),
-        ))
+        AvifError::unknown_error("all the codecs failed to extract an image")
     }
 
     fn get_next_image_grid(
@@ -877,20 +967,31 @@ impl Decoder for MediaCodec {
             // supported.
             grid_image_helper.cell_index = starting_cell_index;
         }
-        Err(AvifError::UnknownError(
-            "all the codecs failed to extract an image".into(),
-        ))
+        AvifError::unknown_error("all the codecs failed to extract an image")
+    }
+
+    fn get_last_image(
+        &mut self,
+        _payloads: &[Vec<u8>],
+        _spatial_id: u8,
+        _image: &mut Image,
+        _category: Category,
+    ) -> AvifResult<()> {
+        AvifError::not_implemented()
     }
 }
 
 impl MediaCodec {
-    fn hevc_whole_nal_units(&self, payload: &[u8]) -> AvifResult<Option<Vec<u8>>> {
-        if !self.config.unwrap_ref().codec_config.is_heic() {
+    fn hevc_whole_nal_units(
+        payload: &[u8],
+        codec_config: &CodecConfiguration,
+    ) -> AvifResult<Option<Vec<u8>>> {
+        if codec_config.compression_format() != CompressionFormat::Heic {
             return Ok(None);
         }
         // For HEVC, MediaCodec expects whole NAL units with each unit prefixed with a start code
         // of "\x00\x00\x00\x01".
-        let nal_length_size = self.config.unwrap_ref().codec_config.nal_length_size() as usize;
+        let nal_length_size = codec_config.nal_length_size() as usize;
         let mut offset = 0;
         let mut hevc_payload = Vec::new();
         while offset < payload.len() {

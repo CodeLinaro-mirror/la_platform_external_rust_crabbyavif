@@ -39,19 +39,22 @@ pub fn get_decoder(filename: &str) -> decoder::Decoder {
     decoder
 }
 
-#[cfg(feature = "png")]
-pub fn decode_png(filename: &str) -> Vec<u8> {
-    let decoder = png::Decoder::new(std::fs::File::open(get_test_file(filename)).unwrap());
-    let mut reader = decoder.read_info().unwrap();
-    // Indexed colors are not supported.
-    assert_ne!(reader.output_color_type().0, png::ColorType::Indexed);
-    let mut pixels = vec![0; reader.output_buffer_size()];
-    reader.next_frame(&mut pixels).unwrap();
-    pixels
+pub fn read_image(path: &str) -> AvifResult<Image> {
+    use crabby_avif::utils::reader::{Config, Reader};
+    Ok(<dyn Reader>::create(path)?
+        .read_frame(&Config::default())?
+        .0)
 }
 
-fn full_to_limited_pixel(min: i32, max: i32, full: i32, v: u16) -> u16 {
-    let v = v as i32;
+#[cfg(feature = "png")]
+pub fn write_png(image: &Image, filename: &str) -> AvifResult<()> {
+    use crabby_avif::utils::writer::{png::PngWriter, Writer};
+    let mut file = std::fs::File::create(filename).unwrap();
+    PngWriter::default().write_frame(&mut file, image)
+}
+
+fn full_to_limited_pixel(min: u32, max: u32, full: u32, v: u16) -> u16 {
+    let v = v as u32;
     let v = (((v * (max - min)) + (full / 2)) / full) + min;
     if v < min {
         min as u16
@@ -67,9 +70,11 @@ fn full_to_limited(v: u16, plane: Plane, depth: u8) -> u16 {
         (Plane::Y, 8) => full_to_limited_pixel(16, 235, 255, v),
         (Plane::Y, 10) => full_to_limited_pixel(64, 940, 1023, v),
         (Plane::Y, 12) => full_to_limited_pixel(256, 3760, 4095, v),
+        (Plane::Y, 16) => full_to_limited_pixel(4096, 60160, 65535, v),
         (Plane::U | Plane::V, 8) => full_to_limited_pixel(16, 240, 255, v),
         (Plane::U | Plane::V, 10) => full_to_limited_pixel(64, 960, 1023, v),
         (Plane::U | Plane::V, 12) => full_to_limited_pixel(256, 3840, 4095, v),
+        (Plane::U | Plane::V, 16) => full_to_limited_pixel(4096, 61440, 65535, v),
         _ => unreachable!(""),
     }
 }
@@ -94,6 +99,7 @@ pub fn generate_gradient_image(
     if alpha {
         image.allocate_planes(Category::Alpha)?;
         image.alpha_present = true;
+        image.alpha_premultiplied = false;
     }
     for plane in ALL_PLANES {
         if !image.has_plane(plane) {
@@ -103,23 +109,24 @@ pub fn generate_gradient_image(
         let max_xy_sum = plane_data.width + plane_data.height - 2;
         for y in 0..plane_data.height {
             if image.depth == 8 {
-                let row = image.row_exact_mut(plane, y)?;
+                let row = image.row_mut(plane, y)?;
                 for x in 0..plane_data.width {
-                    let value = (x + y) % (max_xy_sum + 1);
-                    row[x as usize] = (value * 255 / std::cmp::max(1, max_xy_sum)) as u8;
+                    let value = (x + y + plane as u32) % (max_xy_sum + 1);
+                    let pixel = &mut row[x as usize];
+                    *pixel = (value * 255 / std::cmp::max(1, max_xy_sum)) as u8;
                     if yuv_range == YuvRange::Limited && plane != Plane::A {
-                        row[x as usize] =
-                            full_to_limited(row[x as usize] as u16, plane, depth) as u8;
+                        *pixel = full_to_limited(*pixel as u16, plane, depth) as u8;
                     }
                 }
             } else {
                 let max_channel = image.max_channel() as u32;
-                let row = image.row16_exact_mut(plane, y)?;
+                let row = image.row16_mut(plane, y)?;
                 for x in 0..plane_data.width {
-                    let value = (x + y) % (max_xy_sum + 1);
-                    row[x as usize] = (value * max_channel / std::cmp::max(1, max_xy_sum)) as u16;
+                    let value = (x + y + plane as u32) % (max_xy_sum + 1);
+                    let pixel = &mut row[x as usize];
+                    *pixel = (value * max_channel / std::cmp::max(1, max_xy_sum)) as u16;
                     if yuv_range == YuvRange::Limited && plane != Plane::A {
-                        row[x as usize] = full_to_limited(row[x as usize], plane, depth);
+                        *pixel = full_to_limited(*pixel, plane, depth);
                     }
                 }
             }
@@ -212,11 +219,11 @@ pub fn fill_plane(image: &mut Image, plane: Plane, value: u16) -> AvifResult<()>
     let plane_data = image.plane_data(plane).ok_or(AvifError::NoContent)?;
     for y in 0..plane_data.height {
         if image.depth == 8 {
-            for pixel in image.row_exact_mut(Plane::A, y)? {
+            for pixel in image.row_mut(Plane::A, y)? {
                 *pixel = value as u8;
             }
         } else {
-            for pixel in image.row16_exact_mut(Plane::A, y)? {
+            for pixel in image.row16_mut(Plane::A, y)? {
                 *pixel = value;
             }
         }
@@ -321,10 +328,8 @@ pub fn merge_cells_into_grid_image(
     Ok(image)
 }
 
-pub const HAS_DECODER: bool = cfg!(any(
-    feature = "dav1d",
-    feature = "libgav1",
-    feature = "android_mediacodec"
-));
+pub const HAS_DECODER: bool = cfg!(any(feature = "dav1d", feature = "android_mediacodec"));
+
+pub const HAS_NON_ANDROID_DECODER: bool = cfg!(feature = "dav1d");
 
 pub const HAS_ENCODER: bool = cfg!(feature = "aom");

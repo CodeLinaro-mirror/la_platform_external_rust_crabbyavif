@@ -508,7 +508,7 @@ fn avif_image_allocate_planes_helper(
         || image.width > decoder::DEFAULT_IMAGE_DIMENSION_LIMIT
         || image.height > decoder::DEFAULT_IMAGE_DIMENSION_LIMIT
     {
-        return Err(AvifError::InvalidArgument);
+        return AvifError::invalid_argument();
     }
     let channel_size = if image.depth == 8 { 1 } else { 2 };
     let alloc_width = round2_u32(image.width);
@@ -524,7 +524,7 @@ fn avif_image_allocate_planes_helper(
             // SAFETY: Pre-conditions are met to call this function.
             image.yuvPlanes[0] = unsafe { crabby_avifAlloc(y_size) as *mut u8 };
             if image.yuvPlanes[0].is_null() {
-                return Err(AvifError::OutOfMemory);
+                return AvifError::out_of_memory();
             }
         }
         if !image.yuvFormat.is_monochrome() {
@@ -549,7 +549,7 @@ fn avif_image_allocate_planes_helper(
                 // SAFETY: Pre-conditions are met to call this function.
                 image.yuvPlanes[plane] = unsafe { crabby_avifAlloc(uv_size) as *mut u8 };
                 if image.yuvPlanes[plane].is_null() {
-                    return Err(AvifError::OutOfMemory);
+                    return AvifError::out_of_memory();
                 }
             }
         }
@@ -560,7 +560,7 @@ fn avif_image_allocate_planes_helper(
         // SAFETY: Pre-conditions are met to call this function.
         image.alphaPlane = unsafe { crabby_avifAlloc(y_size) as *mut u8 };
         if image.alphaPlane.is_null() {
-            return Err(AvifError::OutOfMemory);
+            return AvifError::out_of_memory();
         }
     }
     Ok(())
@@ -716,13 +716,7 @@ pub unsafe extern "C" fn crabby_avifImagePlaneWidth(
             | PixelFormat::AndroidNv12
             | PixelFormat::AndroidNv21 => 0,
         },
-        3 => {
-            if !image.alphaPlane.is_null() {
-                image.width
-            } else {
-                0
-            }
-        }
+        3 if !image.alphaPlane.is_null() => image.width,
         _ => 0,
     }
 }
@@ -749,13 +743,7 @@ pub unsafe extern "C" fn crabby_avifImagePlaneHeight(
                 (image.height + shift_y) >> shift_y
             }
         }
-        3 => {
-            if !image.alphaPlane.is_null() {
-                image.height
-            } else {
-                0
-            }
-        }
+        3 if !image.alphaPlane.is_null() => image.height,
         _ => 0,
     }
 }
@@ -784,12 +772,27 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
     {
         return avifResult::InvalidArgument;
     }
-    if !src.yuvFormat.is_monochrome()
+    let (x, y) = if !src.yuvFormat.is_monochrome()
         && ((rect.x & src.yuvFormat.chroma_shift_x().0) != 0
             || (rect.y & src.yuvFormat.chroma_shift_y()) != 0)
     {
-        return avifResult::InvalidArgument;
-    }
+        if cfg!(feature = "android_mediacodec") {
+            // On Android, when an odd row/column is requested for a subsampled plane, return the
+            // nearest even row/column rounded down.
+            if (rect.x % 2) == 1 && (rect.y % 2) == 1 {
+                (rect.x - 1, rect.y - 1)
+            } else if (rect.x % 2) == 1 {
+                (rect.x - 1, rect.y)
+            } else {
+                // rect.y must be odd in this case because of the surrounding if condition.
+                (rect.x, rect.y - 1)
+            }
+        } else {
+            return avifResult::InvalidArgument;
+        }
+    } else {
+        (rect.x, rect.y)
+    };
     *dst = avifImage {
         width: src.width,
         height: src.height,
@@ -817,8 +820,8 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
             continue;
         }
         let chroma_shift = src.yuvFormat.chroma_shift_x();
-        let x = if plane == 0 { rect.x } else { (rect.x >> chroma_shift.0) << chroma_shift.1 };
-        let y = if plane == 0 { rect.y } else { rect.y >> src.yuvFormat.chroma_shift_y() };
+        let x = if plane == 0 { x } else { (x >> chroma_shift.0) << chroma_shift.1 };
+        let y = if plane == 0 { y } else { y >> src.yuvFormat.chroma_shift_y() };
         let offset = match isize_from_u32(y * src.yuvRowBytes[plane] + x * pixel_size) {
             Ok(x) => x,
             _ => return avifResult::InvalidArgument,
@@ -829,7 +832,7 @@ pub unsafe extern "C" fn crabby_avifImageSetViewRect(
         dst.yuvRowBytes[plane] = src.yuvRowBytes[plane];
     }
     if !src.alphaPlane.is_null() {
-        let offset = match isize_from_u32(rect.y * src.alphaRowBytes + rect.x * pixel_size) {
+        let offset = match isize_from_u32(y * src.alphaRowBytes + x * pixel_size) {
             Ok(x) => x,
             _ => return avifResult::InvalidArgument,
         };

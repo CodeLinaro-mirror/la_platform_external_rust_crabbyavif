@@ -15,22 +15,26 @@
 #[cfg(feature = "dav1d")]
 pub mod dav1d;
 
-#[cfg(feature = "libgav1")]
-pub mod libgav1;
-
 #[cfg(feature = "android_mediacodec")]
 pub mod android_mediacodec;
 
 #[cfg(feature = "aom")]
 pub mod aom;
 
-use crate::decoder::CodecChoice;
+#[cfg(feature = "avm")]
+pub mod avm;
+
+#[cfg(feature = "jpegxl")]
+pub mod libjxl;
+
+use crate::decoder::item::Item;
 use crate::decoder::GridImageHelper;
 use crate::image::Image;
 use crate::parser::mp4box::CodecConfiguration;
 use crate::AndroidMediaCodecOutputColorFormat;
 use crate::AvifResult;
 use crate::Category;
+use crate::CodecChoice;
 
 #[cfg(feature = "encoder")]
 use crate::encoder::*;
@@ -39,7 +43,7 @@ use std::num::NonZero;
 
 // Not all fields of this struct are used in all the configurations.
 #[allow(dead_code)]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct DecoderConfig {
     pub operating_point: u8,
     pub all_layers: bool,
@@ -64,6 +68,8 @@ pub(crate) trait Decoder {
         spatial_id: u8,
         image: &mut Image,
         category: Category,
+        item: Option<&Item>,
+        signal_eos: bool,
     ) -> AvifResult<()>;
     // Decode a list of input images and outputs them into the |grid_image_helper|.
     fn get_next_image_grid(
@@ -71,6 +77,14 @@ pub(crate) trait Decoder {
         payloads: &[Vec<u8>],
         spatial_id: u8,
         grid_image_helper: &mut GridImageHelper,
+    ) -> AvifResult<()>;
+    // Decode a list of input images and write the output of the last decoded image into |image|.
+    fn get_last_image(
+        &mut self,
+        payloads: &[Vec<u8>],
+        spatial_id: u8,
+        image: &mut Image,
+        category: Category,
     ) -> AvifResult<()>;
     // Destruction must be implemented using Drop.
 }
@@ -82,7 +96,7 @@ pub(crate) trait Decoder {
 pub(crate) struct EncoderConfig {
     pub tile_rows_log2: i32,
     pub tile_columns_log2: i32,
-    pub quantizer: i32,
+    pub quality: f32, // From 0 (maximum distortion) to 100 (lossless) inclusive.
     pub disable_lagged_output: bool,
     pub is_single_image: bool,
     pub speed: Option<u32>,
@@ -127,13 +141,18 @@ impl EncoderConfig {
         options
     }
 
+    pub(crate) fn quantizer(&self) -> i32 {
+        ((100 - (self.quality.clamp(0.0, 100.0) as i32)) * 63 + 50) / 100
+    }
+
     pub(crate) fn min_max_quantizers(&self) -> (u32, u32) {
-        if self.quantizer == 0 {
+        let quantizer = self.quantizer();
+        if quantizer == 0 {
             (0, 0)
         } else {
             (
-                std::cmp::max(self.quantizer - 4, 0) as u32,
-                std::cmp::min(self.quantizer + 4, 63) as u32,
+                std::cmp::max(quantizer - 4, 0) as u32,
+                std::cmp::min(quantizer + 4, 63) as u32,
             )
         }
     }
@@ -149,6 +168,13 @@ pub(crate) trait Encoder {
         output_samples: &mut Vec<crate::encoder::Sample>,
     ) -> AvifResult<()>;
     fn finish(&mut self, output_samples: &mut Vec<crate::encoder::Sample>) -> AvifResult<()>;
+    fn get_codec_config(
+        &self,
+        image: &Image,
+        is_single_image: bool,
+        is_lossless: bool,
+        output_samples: &[crate::encoder::Sample],
+    ) -> AvifResult<CodecConfiguration>;
     // Destruction must be implemented using Drop.
 }
 

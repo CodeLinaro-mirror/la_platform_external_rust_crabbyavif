@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::image::YuvRange;
+use crate::internal_utils::TryClone;
 use crate::utils::*;
 use crate::*;
 
@@ -37,7 +38,7 @@ impl GainMapMetadata {
             self.base_offset[i].is_valid()?;
             self.alternate_offset[i].is_valid()?;
             if self.max[i].as_f64()? < self.min[i].as_f64()? || self.gamma[i].0 == 0 {
-                return Err(AvifError::InvalidArgument);
+                return AvifError::invalid_argument();
             }
         }
         self.base_hdr_headroom.is_valid()?;
@@ -97,6 +98,17 @@ impl PartialEq for GainMap {
             && self.alt_plane_count == other.alt_plane_count
             && self.alt_plane_depth == other.alt_plane_depth
             && self.alt_clli == other.alt_clli
+    }
+}
+
+impl GainMap {
+    pub(crate) fn try_deep_clone(&self) -> AvifResult<Self> {
+        Ok(GainMap {
+            image: self.image.try_deep_clone()?,
+            metadata: self.metadata.clone(),
+            alt_icc: self.alt_icc.try_clone()?,
+            ..*self
+        })
     }
 }
 

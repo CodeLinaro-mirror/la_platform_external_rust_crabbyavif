@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod io;
+pub mod sampletransform;
 pub mod stream;
 
 use crate::parser::mp4box::*;
@@ -25,7 +26,7 @@ use std::ops::Range;
 macro_rules! conversion_function {
     ($func:ident, $to: ident, $from:ty) => {
         pub(crate) fn $func(value: $from) -> AvifResult<$to> {
-            $to::try_from(value).or(Err(AvifError::BmffParseFailed("".into())))
+            $to::try_from(value).map_err(AvifError::map_unknown_error)
         }
     };
 }
@@ -33,7 +34,6 @@ macro_rules! conversion_function {
 conversion_function!(usize_from_u64, usize, u64);
 conversion_function!(usize_from_u32, usize, u32);
 conversion_function!(usize_from_u16, usize, u16);
-#[cfg(feature = "sample_transform")]
 conversion_function!(usize_from_u8, usize, u8);
 #[cfg(feature = "android_mediacodec")]
 conversion_function!(usize_from_isize, usize, isize);
@@ -106,9 +106,7 @@ pub(crate) fn find_nclx(properties: &[ItemProperty]) -> AvifResult<Option<&Nclx>
     for property in properties {
         if let ItemProperty::ColorInformation(ColorInformation::Nclx(nclx)) = property {
             if single_nclx.is_some() {
-                return Err(AvifError::BmffParseFailed(
-                    "multiple nclx were found".into(),
-                ));
+                return AvifError::bmff_parse_failed("multiple nclx were found");
             }
             single_nclx = Some(nclx);
         }
@@ -122,7 +120,7 @@ pub(crate) fn find_icc(properties: &[ItemProperty]) -> AvifResult<Option<&Vec<u8
     for property in properties {
         if let ItemProperty::ColorInformation(ColorInformation::Icc(icc)) = property {
             if single_icc.is_some() {
-                return Err(AvifError::BmffParseFailed("multiple icc were found".into()));
+                return AvifError::bmff_parse_failed("multiple icc were found");
             }
             single_icc = Some(icc);
         }
@@ -182,10 +180,10 @@ pub(crate) fn create_vec_exact<T>(size: usize) -> AvifResult<Vec<T>> {
     // Requesting an allocation larger than this value will cause the fuzzers to crash instead of
     // returning null. Remove this check once that behavior is fixed.
     if u64_from_usize(allocation_size)? >= 2_145_386_496 {
-        return Err(AvifError::OutOfMemory);
+        return AvifError::out_of_memory();
     }
     if v.try_reserve_exact(size).is_err() {
-        return Err(AvifError::OutOfMemory);
+        return AvifError::out_of_memory();
     }
     Ok(v)
 }
@@ -200,9 +198,43 @@ pub(crate) fn assert_eq_f32_array(a: &[f32], b: &[f32]) {
 
 pub(crate) fn check_slice_range(len: usize, range: &Range<usize>) -> AvifResult<()> {
     if range.start >= len || range.end > len {
-        return Err(AvifError::NoContent);
+        return AvifError::no_content();
     }
     Ok(())
+}
+
+#[cfg(any(feature = "jpegxl", all(test, feature = "avm")))]
+pub(crate) fn are_planes_equal(image1: &Image, image2: &Image, plane: Plane) -> AvifResult<bool> {
+    if !image1.has_same_properties_and_cicp(image2)
+        || image1.has_plane(plane) != image2.has_plane(plane)
+    {
+        return Ok(false);
+    }
+    if !image1.has_plane(plane) {
+        return Ok(true);
+    }
+    let width = image1.width(plane);
+    let height = image1.height(plane);
+    for y in 0..height as u32 {
+        if image1.depth > 8 {
+            if image1.row16(plane, y)?[..width] != image2.row16(plane, y)?[..width] {
+                return Ok(false);
+            }
+        } else if image1.row(plane, y)?[..width] != image2.row(plane, y)?[..width] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(any(feature = "jpegxl", all(test, feature = "avm")))]
+pub(crate) fn are_images_equal(image1: &Image, image2: &Image) -> AvifResult<bool> {
+    for plane in image::ALL_PLANES {
+        if !are_planes_equal(image1, image2, plane)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) const AUXI_ALPHA_URN: &str = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
@@ -215,39 +247,38 @@ pub(crate) fn validate_grid_image_dimensions(image: &Image, grid: &Grid) -> Avif
     if checked_mul!(image.width, grid.columns)? < grid.width
         || checked_mul!(image.height, grid.rows)? < grid.height
     {
-        return Err(AvifError::InvalidImageGrid(
-                        "Grid image tiles do not completely cover the image (HEIF (ISO/IEC 23008-12:2017), Section 6.6.2.3.1)".into(),
-                    ));
+        return AvifError::invalid_image_grid(
+            "Grid image tiles do not completely cover the image (HEIF (ISO/IEC 23008-12:2017), \
+                        Section 6.6.2.3.1)",
+        );
     }
     if checked_mul!(image.width, grid.columns)? < grid.width
         || checked_mul!(image.height, grid.rows)? < grid.height
     {
-        return Err(AvifError::InvalidImageGrid(
+        return AvifError::invalid_image_grid(
             "Grid image tiles do not completely cover the image (HEIF (ISO/IEC 23008-12:2017), \
-                    Section 6.6.2.3.1)"
-                .into(),
-        ));
+                    Section 6.6.2.3.1)",
+        );
     }
     if checked_mul!(image.width, grid.columns - 1)? >= grid.width
         || checked_mul!(image.height, grid.rows - 1)? >= grid.height
     {
-        return Err(AvifError::InvalidImageGrid(
+        return AvifError::invalid_image_grid(
             "Grid image tiles in the rightmost column and bottommost row do not overlap the \
                      reconstructed image grid canvas. See MIAF (ISO/IEC 23000-22:2019), Section \
-                     7.3.11.4.2, Figure 2"
-                .into(),
-        ));
+                     7.3.11.4.2, Figure 2",
+        );
     }
     // ISO/IEC 23000-22:2019, Section 7.3.11.4.2:
     //   - the tile_width shall be greater than or equal to 64, and should be a multiple of 64
     //   - the tile_height shall be greater than or equal to 64, and should be a multiple of 64
     // The "should" part is ignored here.
     if image.width < 64 || image.height < 64 {
-        return Err(AvifError::InvalidImageGrid(format!(
+        return AvifError::invalid_image_grid(format!(
             "Grid image tile width ({}) or height ({}) cannot be smaller than 64. See MIAF \
                      (ISO/IEC 23000-22:2019), Section 7.3.11.4.2",
             image.width, image.height
-        )));
+        ));
     }
     // ISO/IEC 23000-22:2019, Section 7.3.11.4.2:
     //   - when the images are in the 4:2:2 chroma sampling format the horizontal tile offsets
@@ -263,12 +294,12 @@ pub(crate) fn validate_grid_image_dimensions(image: &Image, grid: &Grid) -> Avif
             || (image.yuv_format == PixelFormat::Yuv420
                 && (grid.height % 2 != 0 || image.height % 2 != 0)))
     {
-        return Err(AvifError::InvalidImageGrid(format!(
+        return AvifError::invalid_image_grid(format!(
             "Grid image width ({}) or height ({}) or tile width ({}) or height ({}) shall be \
                     even if chroma is subsampled in that dimension. See MIAF \
                     (ISO/IEC 23000-22:2019), Section 7.3.11.4.2",
             grid.width, grid.height, image.width, image.height
-        )));
+        ));
     }
     Ok(())
 }
@@ -300,7 +331,7 @@ impl<T> PointerSlice<T> {
     /// struct. It must point to a memory region of at least `size` elements.
     pub unsafe fn create(ptr: *mut T, size: usize) -> AvifResult<Self> {
         if ptr.is_null() || size == 0 {
-            return Err(AvifError::NoContent);
+            return AvifError::no_content();
         }
         // Ensure that size does not exceed isize::MAX.
         let _ = isize_from_usize(size)?;
@@ -345,5 +376,20 @@ impl<T> PointerSlice<T> {
 
     pub fn is_empty(&self) -> bool {
         self.slice_impl().is_empty()
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) trait TryClone: Sized {
+    fn try_clone(&self) -> AvifResult<Self>;
+}
+
+impl<T: Clone> TryClone for Vec<T> {
+    fn try_clone(&self) -> AvifResult<Vec<T>> {
+        let mut vec: Vec<T> = vec![];
+        vec.try_reserve_exact(self.len())
+            .map_err(AvifError::map_out_of_memory)?;
+        vec.extend_from_slice(self.as_slice());
+        Ok(vec)
     }
 }

@@ -85,6 +85,11 @@ impl From<&avifRGBImage> for rgb::Image {
             (rgb::Format::Abgr, false) => rgb::Format::Abgr,
             (rgb::Format::Rgb565, _) => rgb::Format::Rgb565,
             (rgb::Format::Rgba1010102, _) => rgb::Format::Rgba1010102,
+            (rgb::Format::Gray, _) => rgb::Format::Gray,
+            (rgb::Format::GrayA, true) => rgb::Format::Gray,
+            (rgb::Format::GrayA, false) => rgb::Format::GrayA,
+            (rgb::Format::AGray, true) => rgb::Format::Gray,
+            (rgb::Format::AGray, false) => rgb::Format::AGray,
         };
         dst.shuffle_channels_to(format).unwrap()
     }
@@ -179,7 +184,7 @@ fn CopyPlanes(dst: &mut avifImage, src: &Image) -> AvifResult<()> {
                 dst.alphaRowBytes,
             ];
             for y in 0..plane_data.height {
-                let src_slice = src.row_exact(plane, y)?;
+                let src_slice = src.row(plane, y)?;
                 let dst_slice = unsafe {
                     std::slice::from_raw_parts_mut(
                         dst_planes[plane.as_usize()]
@@ -199,7 +204,7 @@ fn CopyPlanes(dst: &mut avifImage, src: &Image) -> AvifResult<()> {
                 // SAFETY: Pre-conditions are met to call these two functions.
                 dst.yuvPlanes[2] = unsafe { crabby_avifAlloc(plane_size) } as *mut _;
                 if dst.yuvPlanes[2].is_null() {
-                    return Err(AvifError::OutOfMemory);
+                    return AvifError::out_of_memory();
                 }
                 dst.yuvRowBytes[2] = plane_data.width * 2;
             }
@@ -216,7 +221,7 @@ fn CopyPlanes(dst: &mut avifImage, src: &Image) -> AvifResult<()> {
                 dst.alphaRowBytes / 2,
             ];
             for y in 0..plane_data.height {
-                let src_slice = src.row16_exact(plane, y)?;
+                let src_slice = src.row16(plane, y)?;
                 let dst_slice = unsafe {
                     std::slice::from_raw_parts_mut(
                         dst_planes[plane.as_usize()]

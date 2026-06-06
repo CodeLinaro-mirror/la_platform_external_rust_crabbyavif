@@ -61,15 +61,6 @@ impl Pixels {
         }
     }
 
-    pub(crate) fn pixel_bit_size(&self) -> usize {
-        match self {
-            Pixels::Pointer(_) => 0,
-            Pixels::Pointer16(_) => 0,
-            Pixels::Buffer(_) => 8,
-            Pixels::Buffer16(_) => 16,
-        }
-    }
-
     pub(crate) fn has_data(&self) -> bool {
         match self {
             Pixels::Pointer(ptr) => !ptr.is_empty(),
@@ -81,26 +72,22 @@ impl Pixels {
 
     pub(crate) fn resize(&mut self, size: usize, default: u16) -> AvifResult<()> {
         match self {
-            Pixels::Pointer(_) => return Err(AvifError::InvalidArgument),
-            Pixels::Pointer16(_) => return Err(AvifError::InvalidArgument),
+            Pixels::Pointer(_) => return AvifError::invalid_argument(),
+            Pixels::Pointer16(_) => return AvifError::invalid_argument(),
             Pixels::Buffer(buffer) => {
                 if buffer.capacity() < size && buffer.try_reserve_exact(size).is_err() {
-                    return Err(AvifError::OutOfMemory);
+                    return AvifError::out_of_memory();
                 }
                 buffer.resize(size, default as u8);
             }
             Pixels::Buffer16(buffer) => {
                 if buffer.capacity() < size && buffer.try_reserve_exact(size).is_err() {
-                    return Err(AvifError::OutOfMemory);
+                    return AvifError::out_of_memory();
                 }
                 buffer.resize(size, default);
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn is_pointer(&self) -> bool {
-        matches!(self, Pixels::Pointer(_) | Pixels::Pointer16(_))
     }
 
     // This function may not be used in all configurations.
@@ -161,29 +148,6 @@ impl Pixels {
         }
     }
 
-    pub(crate) fn try_clone(&self) -> AvifResult<Pixels> {
-        match self {
-            Pixels::Pointer(ptr) => Ok(Pixels::Pointer(*ptr)),
-            Pixels::Pointer16(ptr) => Ok(Pixels::Pointer16(*ptr)),
-            Pixels::Buffer(buffer) => {
-                let mut cloned_buffer: Vec<u8> = vec![];
-                cloned_buffer
-                    .try_reserve_exact(buffer.len())
-                    .or(Err(AvifError::OutOfMemory))?;
-                cloned_buffer.extend_from_slice(buffer);
-                Ok(Pixels::Buffer(cloned_buffer))
-            }
-            Pixels::Buffer16(buffer16) => {
-                let mut cloned_buffer16: Vec<u16> = vec![];
-                cloned_buffer16
-                    .try_reserve_exact(buffer16.len())
-                    .or(Err(AvifError::OutOfMemory))?;
-                cloned_buffer16.extend_from_slice(buffer16);
-                Ok(Pixels::Buffer16(cloned_buffer16))
-            }
-        }
-    }
-
     pub fn slice(&self, offset: u32, size: u32) -> AvifResult<&[u8]> {
         let offset: usize = usize_from_u32(offset)?;
         let size: usize = usize_from_u32(size)?;
@@ -192,14 +156,14 @@ impl Pixels {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 ptr.slice(offset..end)
             }
-            Pixels::Pointer16(_) => Err(AvifError::NoContent),
+            Pixels::Pointer16(_) => AvifError::no_content(),
             Pixels::Buffer(buffer) => {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 let range = offset..end;
                 check_slice_range(buffer.len(), &range)?;
                 Ok(&buffer[range])
             }
-            Pixels::Buffer16(_) => Err(AvifError::NoContent),
+            Pixels::Buffer16(_) => AvifError::no_content(),
         }
     }
 
@@ -211,14 +175,14 @@ impl Pixels {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 ptr.slice_mut(offset..end)
             }
-            Pixels::Pointer16(_) => Err(AvifError::NoContent),
+            Pixels::Pointer16(_) => AvifError::no_content(),
             Pixels::Buffer(buffer) => {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 let range = offset..end;
                 check_slice_range(buffer.len(), &range)?;
                 Ok(&mut buffer[range])
             }
-            Pixels::Buffer16(_) => Err(AvifError::NoContent),
+            Pixels::Buffer16(_) => AvifError::no_content(),
         }
     }
 
@@ -226,12 +190,12 @@ impl Pixels {
         let offset: usize = usize_from_u32(offset)?;
         let size: usize = usize_from_u32(size)?;
         match self {
-            Pixels::Pointer(_) => Err(AvifError::NoContent),
+            Pixels::Pointer(_) => AvifError::no_content(),
             Pixels::Pointer16(ptr) => {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 ptr.slice(offset..end)
             }
-            Pixels::Buffer(_) => Err(AvifError::NoContent),
+            Pixels::Buffer(_) => AvifError::no_content(),
             Pixels::Buffer16(buffer) => {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 let range = offset..end;
@@ -245,12 +209,12 @@ impl Pixels {
         let offset: usize = usize_from_u32(offset)?;
         let size: usize = usize_from_u32(size)?;
         match self {
-            Pixels::Pointer(_) => Err(AvifError::NoContent),
+            Pixels::Pointer(_) => AvifError::no_content(),
             Pixels::Pointer16(ptr) => {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 ptr.slice_mut(offset..end)
             }
-            Pixels::Buffer(_) => Err(AvifError::NoContent),
+            Pixels::Buffer(_) => AvifError::no_content(),
             Pixels::Buffer16(buffer) => {
                 let end = offset.checked_add(size).ok_or(AvifError::NoContent)?;
                 let range = offset..end;
@@ -259,4 +223,18 @@ impl Pixels {
             }
         }
     }
+}
+
+// From PixelInformationProperty semantics in ISO/IEC 23008-12/DAM 2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum ChannelIdc {
+    Unused = 0,
+    Unspecified = 1,
+    FirstColorChannel = 2,  // e.g. monochrome, Y, R, C
+    SecondColorChannel = 3, // e.g. U, Cb, G, M
+    ThirdColorChannel = 4,  // e.g. V, Cr, B, Y
+    Alpha = 5,
+    Depth = 6,
+    FourthColorChannel = 7, // e.g. K
 }

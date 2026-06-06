@@ -7,15 +7,15 @@ description: "CrabbyAvif is a rust library that is used for AVIF Image Decoding"
 third_party {
   license_type: NOTICE
   last_upgrade_date {
-    year: 2025
-    month: 7
+    year: 2026
+    month: 5
     day: 18
   }
   homepage: "https://github.com/webmproject/CrabbyAvif"
   identifier {
     type: "Git"
     value: "https://github.com/webmproject/CrabbyAvif.git"
-    version: "785ecc79c427f970ce100b464893c91b9b2925c5"
+    version: "5e140b5abb9a91eb25b5ef66d29f6ee784ab7eab"
     primary_source: true
   }
 }
