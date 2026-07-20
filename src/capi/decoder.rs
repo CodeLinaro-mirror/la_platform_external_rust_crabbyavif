@@ -201,12 +201,20 @@ impl From<&avifDecoder> for Settings {
             if (decoder.strictFlags & AVIF_STRICT_ALPHA_ISPE_REQUIRED) != 0 {
                 flags.push(StrictnessFlag::AlphaIspeRequired);
             }
+            if (decoder.strictFlags & AVIF_STRICT_MULTIPLE_ILOC_ENTRIES_FOR_SAME_ITEM_DISALLOWED)
+                != 0
+            {
+                flags.push(StrictnessFlag::MultipleIlocEntriesForSameItemDisallowed);
+            }
             Strictness::SpecificInclude(flags)
         };
         let image_content_to_decode_flags: ImageContentType = match decoder.imageContentToDecode {
             AVIF_IMAGE_CONTENT_ALL => ImageContentType::All,
             AVIF_IMAGE_CONTENT_COLOR_AND_ALPHA => ImageContentType::ColorAndAlpha,
+            AVIF_IMAGE_CONTENT_COLOR_AND_GAIN_MAP => ImageContentType::ColorAndGainMap,
+            AVIF_IMAGE_CONTENT_COLOR => ImageContentType::Color,
             AVIF_IMAGE_CONTENT_GAIN_MAP => ImageContentType::GainMap,
+            // Alpha only is not currently supported and is mapped to ImageContentType::None.
             _ => ImageContentType::None,
         };
         Self {

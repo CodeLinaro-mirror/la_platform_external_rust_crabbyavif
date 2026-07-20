@@ -589,7 +589,7 @@ fn gainmap_oriented() {
         ("gainmap_oriented.avif", 34),
         ("color_grid_gainmap_different_grid.avif", 600)
     ],
-    [ImageContentType::ColorAndAlpha, ImageContentType::GainMap, ImageContentType::All]
+    [ImageContentType::Color, ImageContentType::ColorAndAlpha, ImageContentType::GainMap, ImageContentType::ColorAndGainMap, ImageContentType::All]
 )]
 fn decoded_row_count(
     filename_and_row_count: (&str, u32),
@@ -1701,4 +1701,25 @@ fn identity_derivation_invalid(filename: &str) -> AvifResult<()> {
     let mut decoder = get_decoder(filename);
     assert!(decoder.parse().is_err());
     Ok(())
+}
+
+#[test]
+fn multiple_iloc_entries_for_same_item() {
+    let mut decoder = get_decoder("white_2x2_multiple_iloc_entries_for_same_item.avif");
+    // By default, non-strict files are refused.
+    assert!(matches!(
+        decoder.settings.strictness,
+        decoder::Strictness::All
+    ));
+    let res = decoder.parse();
+    assert!(matches!(res, Err(AvifError::BmffParseFailed(_))));
+    // Allow this kind of file specifically.
+    decoder.settings.strictness = decoder::Strictness::SpecificExclude(vec![
+        decoder::StrictnessFlag::MultipleIlocEntriesForSameItemDisallowed,
+    ]);
+    assert!(decoder.parse().is_ok());
+    if !HAS_DECODER {
+        return;
+    }
+    assert!(decoder.next_image().is_ok());
 }
