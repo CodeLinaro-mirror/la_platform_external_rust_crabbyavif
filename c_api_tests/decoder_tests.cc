@@ -72,6 +72,23 @@ TEST(DecoderTest, AlphaPremultiplied) {
   EXPECT_GT(decoder->image->alphaRowBytes, 0u);
 }
 
+TEST(DecoderTest, AlphaPremultipliedIgnoreAlpha) {
+  if (!testutil::Av1DecoderAvailable()) {
+    GTEST_SKIP() << "AV1 Codec unavailable, skip test.";
+  }
+  auto decoder = CreateDecoder("alpha_premultiplied.avif");
+  ASSERT_NE(decoder, nullptr);
+  decoder->imageContentToDecode &= ~AVIF_IMAGE_CONTENT_ALPHA;
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->compressionFormat, COMPRESSION_FORMAT_AVIF);
+  EXPECT_EQ(decoder->alphaPresent, AVIF_TRUE);
+  ASSERT_NE(decoder->image, nullptr);
+  EXPECT_EQ(decoder->image->alphaPremultiplied, AVIF_TRUE);
+  EXPECT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->image->alphaPlane, nullptr);
+  EXPECT_EQ(decoder->image->alphaRowBytes, 0u);
+}
+
 TEST(DecoderTest, AnimatedImage) {
   if (!testutil::Av1DecoderAvailable()) {
     GTEST_SKIP() << "AV1 Codec unavailable, skip test.";
@@ -116,6 +133,20 @@ TEST(DecoderTest, AnimatedImageWithSourceSetToPrimaryItem) {
 TEST(DecoderTest, AnimatedImageWithAlphaAndMetadata) {
   auto decoder = CreateDecoder("colors-animated-8bpc-alpha-exif-xmp.avif");
   ASSERT_NE(decoder, nullptr);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->compressionFormat, COMPRESSION_FORMAT_AVIF);
+  EXPECT_EQ(decoder->alphaPresent, AVIF_TRUE);
+  EXPECT_EQ(decoder->imageSequenceTrackPresent, AVIF_TRUE);
+  EXPECT_EQ(decoder->imageCount, 5);
+  EXPECT_EQ(decoder->repetitionCount, AVIF_REPETITION_COUNT_INFINITE);
+  EXPECT_EQ(decoder->image->exif.size, 1126);
+  EXPECT_EQ(decoder->image->xmp.size, 3898);
+}
+
+TEST(DecoderTest, AnimatedImageWithAlphaAndMetadataIgnoreAlpha) {
+  auto decoder = CreateDecoder("colors-animated-8bpc-alpha-exif-xmp.avif");
+  ASSERT_NE(decoder, nullptr);
+  decoder->imageContentToDecode &= ~AVIF_IMAGE_CONTENT_ALPHA;
   ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
   EXPECT_EQ(decoder->compressionFormat, COMPRESSION_FORMAT_AVIF);
   EXPECT_EQ(decoder->alphaPresent, AVIF_TRUE);
@@ -333,6 +364,23 @@ TEST(DecoderTest, ColorGridAlphaNoGrid) {
   EXPECT_GT(decoder->image->alphaRowBytes, 0u);
 }
 
+TEST(DecoderTest, ColorGridAlphaNoGridIgnoreAlpha) {
+  if (!testutil::Av1DecoderAvailable()) {
+    GTEST_SKIP() << "AV1 Codec unavailable, skip test.";
+  }
+  // Test case from https://github.com/AOMediaCodec/libavif/issues/1203.
+  auto decoder = CreateDecoder("color_grid_alpha_nogrid.avif");
+  ASSERT_NE(decoder, nullptr);
+  decoder->imageContentToDecode &= ~AVIF_IMAGE_CONTENT_ALPHA;
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->compressionFormat, COMPRESSION_FORMAT_AVIF);
+  EXPECT_EQ(decoder->alphaPresent, AVIF_TRUE);
+  EXPECT_EQ(decoder->imageSequenceTrackPresent, AVIF_FALSE);
+  EXPECT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->image->alphaPlane, nullptr);
+  EXPECT_EQ(decoder->image->alphaRowBytes, 0u);
+}
+
 TEST(DecoderTest, GainMapGrid) {
   auto decoder = CreateDecoder("color_grid_gainmap_different_grid.avif");
   ASSERT_NE(decoder, nullptr);
@@ -347,7 +395,7 @@ TEST(DecoderTest, GainMapGrid) {
   ASSERT_NE(decoded, nullptr);
 
   // Verify that the gain map is present and matches the input.
-  EXPECT_NE(decoder->image->gainMap, nullptr);
+  EXPECT_NE(decoded->gainMap, nullptr);
   // Color+alpha: 4x3 grid of 128x200 tiles.
   EXPECT_EQ(decoded->width, 128u * 4u);
   EXPECT_EQ(decoded->height, 200u * 3u);
@@ -415,7 +463,7 @@ TEST(DecoderTest, IgnoreGainMapButReadMetadata) {
   ASSERT_NE(decoded, nullptr);
 
   // Verify that the gain map was detected...
-  EXPECT_NE(decoder->image->gainMap, nullptr);
+  EXPECT_NE(decoded->gainMap, nullptr);
   // ... but not decoded because enableDecodingGainMap is false by default.
   EXPECT_EQ(decoded->gainMap->image, nullptr);
   // Check that the gain map metadata WAS populated.
@@ -445,7 +493,7 @@ TEST(DecoderTest, IgnoreColorAndAlpha) {
   EXPECT_EQ(decoded->yuvRowBytes[2], 0u);
   EXPECT_EQ(decoded->alphaRowBytes, 0u);
   // The gain map was decoded.
-  EXPECT_NE(decoder->image->gainMap, nullptr);
+  EXPECT_NE(decoded->gainMap, nullptr);
   ASSERT_NE(decoded->gainMap->image, nullptr);
   // Including pixels.
   EXPECT_GT(decoded->gainMap->image->yuvRowBytes[0], 0u);
@@ -461,8 +509,8 @@ TEST(DecoderTest, IgnoreAll) {
   avifImage* decoded = decoder->image;
   ASSERT_NE(decoded, nullptr);
 
-  EXPECT_NE(decoder->image->gainMap, nullptr);
-  ASSERT_EQ(decoder->image->gainMap->image, nullptr);
+  EXPECT_NE(decoded->gainMap, nullptr);
+  ASSERT_EQ(decoded->gainMap->image, nullptr);
 
   // But trying to access the next image should give an error because both
   // ignoreColorAndAlpha and enableDecodingGainMap are set.
@@ -1296,6 +1344,26 @@ TEST(DecoderTest, NullCases) {
   EXPECT_NE(avifDecoderNthImageMaxExtent(nullptr, 0, &extent), AVIF_RESULT_OK);
 
   EXPECT_NE(avifDecoderReset(nullptr), AVIF_RESULT_OK);
+}
+
+TEST(DecoderTest, MultipleIlocExtentsForSameItem) {
+  if (!testutil::Av1DecoderAvailable()) {
+    GTEST_SKIP() << "AV1 Codec unavailable, skip test.";
+  }
+  auto decoder =
+      CreateDecoder("white_2x2_multiple_iloc_entries_for_same_item.avif");
+  ASSERT_NE(decoder, nullptr);
+  // By default, non-strict files are refused.
+  EXPECT_EQ(decoder->strictFlags, (avifStrictFlags)AVIF_STRICT_ENABLED);
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_BMFF_PARSE_FAILED);
+  // Allow this kind of file specifically.
+  decoder->strictFlags =
+      (avifStrictFlags)AVIF_STRICT_ENABLED &
+      ~(avifStrictFlags)
+          AVIF_STRICT_MULTIPLE_ILOC_ENTRIES_FOR_SAME_ITEM_DISALLOWED;
+  ASSERT_EQ(avifDecoderParse(decoder.get()), AVIF_RESULT_OK);
+  EXPECT_EQ(decoder->compressionFormat, COMPRESSION_FORMAT_AVIF);
+  EXPECT_EQ(avifDecoderNextImage(decoder.get()), AVIF_RESULT_OK);
 }
 
 }  // namespace

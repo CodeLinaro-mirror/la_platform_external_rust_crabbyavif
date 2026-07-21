@@ -123,8 +123,10 @@ pub const DEFAULT_IMAGE_COUNT_LIMIT: u32 = 12 * 3600 * 60;
 #[derive(Debug, PartialEq)]
 pub enum ImageContentType {
     None,
+    Color,
     ColorAndAlpha,
     GainMap,
+    ColorAndGainMap,
     All,
 }
 
@@ -132,15 +134,17 @@ impl ImageContentType {
     pub(crate) fn decoding_items(&self) -> Vec<DecodingItem> {
         let categories = match self {
             Self::None => vec![],
+            Self::Color => vec![Category::Color],
             Self::ColorAndAlpha => vec![Category::Color, Category::Alpha],
             Self::GainMap => vec![Category::Gainmap],
+            Self::ColorAndGainMap => vec![Category::Color, Category::Gainmap],
             Self::All => Category::ALL.to_vec(),
         };
         DecodingItem::all_for_categories(&categories)
     }
 
     pub(crate) fn gainmap(&self) -> bool {
-        matches!(self, Self::GainMap | Self::All)
+        matches!(self, Self::GainMap | Self::ColorAndGainMap | Self::All)
     }
 }
 
@@ -213,6 +217,7 @@ pub enum StrictnessFlag {
     PixiRequired,
     ClapValid,
     AlphaIspeRequired,
+    MultipleIlocEntriesForSameItemDisallowed,
 }
 
 #[derive(Debug, Default)]
@@ -247,6 +252,19 @@ impl Strictness {
             Strictness::SpecificExclude(flags) => !flags
                 .iter()
                 .any(|x| matches!(x, StrictnessFlag::AlphaIspeRequired)),
+            _ => false,
+        }
+    }
+
+    fn multiple_iloc_entries_for_same_item_disallowed(&self) -> bool {
+        match self {
+            Strictness::All => true,
+            Strictness::SpecificInclude(flags) => flags
+                .iter()
+                .any(|x| matches!(x, StrictnessFlag::MultipleIlocEntriesForSameItemDisallowed)),
+            Strictness::SpecificExclude(flags) => !flags
+                .iter()
+                .any(|x| matches!(x, StrictnessFlag::MultipleIlocEntriesForSameItemDisallowed)),
             _ => false,
         }
     }
@@ -1016,7 +1034,12 @@ impl Decoder {
                     }
                 }
             }
-            self.items = construct_items(&avif_boxes.meta)?;
+            self.items = construct_items(
+                &avif_boxes.meta,
+                self.settings
+                    .strictness
+                    .multiple_iloc_entries_for_same_item_disallowed(),
+            )?;
             if avif_boxes.ftyp.has_tmap() && !self.items.values().any(|x| x.item_type == "tmap") {
                 return AvifError::bmff_parse_failed("tmap was required but not found");
             }
@@ -1056,7 +1079,12 @@ impl Decoder {
                     .find(|x| x.is_color())
                     .ok_or(AvifError::NoContent)?;
                 if let Some(meta) = &color_track.meta {
-                    let mut color_track_items = construct_items(meta)?;
+                    let mut color_track_items = construct_items(
+                        meta,
+                        self.settings
+                            .strictness
+                            .multiple_iloc_entries_for_same_item_disallowed(),
+                    )?;
                     Self::search_exif_or_xmp_metadata(
                         &mut color_track_items,
                         None,
