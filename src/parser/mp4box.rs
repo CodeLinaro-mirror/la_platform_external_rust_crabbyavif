@@ -16,6 +16,7 @@ use crate::decoder::track::*;
 use crate::decoder::CompressionFormat;
 use crate::decoder::Extent;
 use crate::decoder::GenericIO;
+use crate::decoder::Strictness;
 use crate::gainmap::GainMapMetadata;
 use crate::image::YuvRange;
 use crate::image::MAX_PLANE_COUNT;
@@ -808,8 +809,9 @@ fn parse_pixi(stream: &mut IStream) -> AvifResult<ItemProperty> {
             pixi.planes[i].channel_idc = Some(ChannelIdc::from(stream.read_bits(3)?)); // unsigned int(3) channel_idc;
             stream.skip_bits(1)?; // unsigned int(1) reserved = 0;
             let component_format = stream.read_bits(2)?; // unsigned int(2) component_format;
-            if component_format != 0 {
-                // Only unsigned integer samples are supported. Float and complex types are not.
+            if component_format != 0 && (!cfg!(feature = "satofloat") || component_format != 3) {
+                // Only unsigned integer samples are supported (and floating point samples if the
+                // "satofloat" feature is enabled). Signed integer and complex samples are not.
                 return AvifError::not_implemented();
             }
 
@@ -2160,7 +2162,7 @@ fn parse_moov(stream: &mut IStream) -> AvifResult<Vec<Track>> {
     Ok(tracks)
 }
 
-pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
+pub(crate) fn parse(io: &mut GenericIO, strictness: &Strictness) -> AvifResult<AvifBoxes> {
     let mut ftyp: Option<FileTypeBox> = None;
     let mut meta: Option<MetaBox> = None;
     let mut seen_mini = false;
@@ -2255,7 +2257,9 @@ pub(crate) fn parse(io: &mut GenericIO) -> AvifResult<AvifBoxes> {
         return AvifError::invalid_ftyp();
     }
     if (ftyp.needs_meta() && meta.is_none())
-        || (ftyp.needs_moov() && tracks.is_none())
+        || (ftyp.needs_moov()
+            && tracks.is_none()
+            && (strictness.hevc_brand_requires_moov() || !ftyp.needs_meta() || meta.is_none()))
         || (ftyp.needs_mini() && !seen_mini)
     {
         return AvifError::truncated_data();
