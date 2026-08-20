@@ -19,6 +19,7 @@ use crate::encoder::Sample;
 use crate::encoder::ScalingMode;
 use crate::image::Image;
 use crate::image::YuvRange;
+use crate::internal_utils::*;
 use crate::parser::obu::Av1SequenceHeader;
 use crate::utils::IFraction;
 use crate::*;
@@ -110,7 +111,10 @@ macro_rules! codec_control {
         if unsafe { aom_codec_control($self.encoder.unwrap_mut() as *mut _, $key as _, $value) }
             != aom_codec_err_t_AOM_CODEC_OK
         {
-            return AvifError::unknown_error("");
+            return AvifError::unknown_error(format!(
+                "aom_codec_control failed: {}",
+                $self.error_string()
+            ));
         }
     };
 }
@@ -137,11 +141,11 @@ fn add_aom_pkt_to_output_samples(
     // that pkt.data.frame is the active field of the union (per libaom API contract).
     // So this access is safe.
     let sync = (unsafe { pkt.data.frame.flags } & AOM_FRAME_IS_KEY) != 0;
-    output_samples.push(Sample::create_from(
+    output_samples.try_push(Sample::create_from(
         encoded_data,
         0..encoded_data.len(),
         sync,
-    )?);
+    )?)?;
     Ok(true)
 }
 
@@ -169,7 +173,9 @@ impl Encoder for Aom {
                 aom_codec_enc_config_default(encoder_iface, cfg_uninit.as_mut_ptr(), aom_usage)
             };
             if err != aom_codec_err_t_AOM_CODEC_OK {
-                return AvifError::unknown_error("");
+                return AvifError::unknown_error(format!(
+                    "aom_codec_enc_config_default failed. err: {err}"
+                ));
             }
             // # Safety: cfg_uninit was initialized in the C function call above.
             let mut aom_config = unsafe { cfg_uninit.assume_init() };
@@ -185,13 +191,9 @@ impl Encoder for Aom {
 
             if config.is_single_image {
                 aom_config.g_limit = 1;
-                aom_config.g_lag_in_frames = 0;
-                aom_config.kf_mode = aom_kf_mode_AOM_KF_DISABLED;
-                aom_config.kf_max_dist = 0;
-            } else {
-                if config.keyframe_interval > 0 {
-                    aom_config.kf_max_dist = config.keyframe_interval as u32;
-                }
+            }
+            if aom_usage != AOM_USAGE_ALL_INTRA && config.keyframe_interval > 0 {
+                aom_config.kf_max_dist = config.keyframe_interval as u32;
             }
             if config.disable_lagged_output {
                 aom_config.g_lag_in_frames = 0;
@@ -204,6 +206,9 @@ impl Encoder for Aom {
                 aom_config.g_threads = cmp::min(config.threads, 64);
             }
 
+            // Encode alpha as 4:0:0.
+            // AVIF specification, Section 4 "Auxiliary Image Items and Sequences":
+            //   The mono_chrome field in the Sequence Header OBU shall be set to 1
             aom_config.monochrome =
                 (category == Category::Alpha || image.yuv_format == PixelFormat::Yuv400).into();
             // end-usage is the only codec specific option that has to be set before initializing
@@ -249,7 +254,10 @@ impl Encoder for Aom {
                 )
             };
             if err != aom_codec_err_t_AOM_CODEC_OK {
-                return AvifError::unknown_error(format!("aom_codec_enc_init failed. err: {err}"));
+                return AvifError::unknown_error(format!(
+                    "aom_codec_enc_init failed: {}",
+                    self.error_string()
+                ));
             }
             // # Safety: encoder_uninit was initialized in the C function call above.
             self.encoder = Some(unsafe { encoder_uninit.assume_init() });
@@ -312,6 +320,13 @@ impl Encoder for Aom {
                 _ => {
                     // libaom's defaults are AOM_CSP_UNKNOWN and 0 (studio/limited range).
                     // Call aom_codec_control() only if the values are not the defaults.
+                    if image.chroma_sample_position != ChromaSamplePosition::Unknown {
+                        codec_control!(
+                            self,
+                            aome_enc_control_id_AV1E_SET_CHROMA_SAMPLE_POSITION,
+                            image.chroma_sample_position as i32
+                        );
+                    }
                     // AV1-ISOBMFF specification, Section 2.3.4:
                     //   The value of full_range_flag in the 'colr' box SHALL match the color_range
                     //   flag in the Sequence Header OBU.
@@ -351,7 +366,8 @@ impl Encoder for Aom {
                 } != aom_codec_err_t_AOM_CODEC_OK
                 {
                     return AvifError::unknown_error(format!(
-                        "Unable to set codec specific option: {key} to {value}"
+                        "Unable to set codec specific option: {key} to {value}: {}",
+                        self.error_string()
                     ));
                 }
             }
@@ -392,7 +408,8 @@ impl Encoder for Aom {
                     };
                     if err != aom_codec_err_t_AOM_CODEC_OK {
                         return AvifError::unknown_error(format!(
-                            "aom_codec_enc_config_set failed. err: {err}"
+                            "aom_codec_enc_config_set failed: {}",
+                            self.error_string()
                         ));
                     }
                 } else if aom_config.rc_end_usage == aom_rc_mode_AOM_CQ
@@ -460,23 +477,18 @@ impl Encoder for Aom {
         aom_image.y_chroma_shift = image.yuv_format.chroma_shift_y();
         match category {
             Category::Alpha => {
-                aom_image.range = aom_color_range_AOM_CR_FULL_RANGE;
-                aom_image.monochrome = 1;
                 aom_image.x_chroma_shift = 1;
                 aom_image.y_chroma_shift = 1;
                 aom_image.planes[0] = image.planes[3].unwrap_ref().ptr_generic() as *mut _;
                 aom_image.stride[0] = image.row_bytes[3] as i32;
             }
             _ => {
-                aom_image.range = image.yuv_range as u32;
                 if image.yuv_format == PixelFormat::Yuv400 {
-                    aom_image.monochrome = 1;
                     aom_image.x_chroma_shift = 1;
                     aom_image.y_chroma_shift = 1;
                     aom_image.planes[0] = image.planes[0].unwrap_ref().ptr_generic() as *mut _;
                     aom_image.stride[0] = image.row_bytes[0] as i32;
                 } else {
-                    aom_image.monochrome = 0;
                     for i in 0..=2 {
                         aom_image.planes[i] = image.planes[i].unwrap_ref().ptr_generic() as *mut _;
                         aom_image.stride[i] = image.row_bytes[i] as i32;
@@ -484,9 +496,6 @@ impl Encoder for Aom {
                 }
             }
         }
-        aom_image.cp = image.color_primaries as u32;
-        aom_image.tc = image.transfer_characteristics as u32;
-        aom_image.mc = image.matrix_coefficients as u32;
         // TODO: b/392112497 - force keyframes when necessary.
         let mut encode_flags = 0i64;
         if self.current_layer > 0 {
@@ -508,7 +517,10 @@ impl Encoder for Aom {
             )
         };
         if err != aom_codec_err_t_AOM_CODEC_OK {
-            return AvifError::unknown_error(format!("err: {err}"));
+            return AvifError::unknown_error(format!(
+                "aom_codec_encode failed: {}",
+                self.error_string()
+            ));
         }
         let mut iter: aom_codec_iter_t = std::ptr::null_mut();
         loop {
@@ -556,7 +568,10 @@ impl Encoder for Aom {
                 )
             };
             if err != aom_codec_err_t_AOM_CODEC_OK {
-                return AvifError::unknown_error("");
+                return AvifError::unknown_error(format!(
+                    "aom_codec_encode with null img failed: {}",
+                    self.error_string()
+                ));
             }
             let mut got_packet = false;
             let mut iter: aom_codec_iter_t = std::ptr::null_mut();
@@ -611,5 +626,20 @@ impl Aom {
             Err(_) => String::new(),
         };
         format!("aom: {version}")
+    }
+
+    fn error_string(&self) -> String {
+        let ctx = self.encoder.unwrap_ref();
+        // # Safety: Calling aom_codec_error() with valid parameters is guaranteed to return a valid char* pointer.
+        let err = unsafe { CStr::from_ptr(aom_codec_error(ctx)).to_string_lossy() };
+        // # Safety: Calling aom_codec_error_detail() with valid parameters is guaranteed to return a null pointer or a valid char* pointer.
+        let detail_ptr = unsafe { aom_codec_error_detail(ctx) };
+        if detail_ptr.is_null() {
+            format!("{err}: no error detail")
+        } else {
+            // # Safety: detail_ptr is a valid char* pointer.
+            let detail = unsafe { CStr::from_ptr(detail_ptr).to_string_lossy() };
+            format!("{err}: {detail}")
+        }
     }
 }
