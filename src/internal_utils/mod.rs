@@ -425,6 +425,14 @@ pub(crate) trait VecExtension<T> {
         T: Clone;
 }
 
+// Same as [].to_vec() but returns an error if the allocation fails.
+#[allow(dead_code)]
+pub(crate) trait SliceExtension<T> {
+    fn try_to_vec(self) -> AvifResult<Vec<T>>
+    where
+        T: Clone;
+}
+
 impl<T> VecExtension<T> for Vec<T> {
     fn try_push(&mut self, value: T) -> AvifResult<()> {
         self.try_reserve(1).map_err(AvifError::map_out_of_memory)?;
@@ -440,5 +448,16 @@ impl<T> VecExtension<T> for Vec<T> {
             .map_err(AvifError::map_out_of_memory)?;
         self.extend_from_slice(value);
         Ok(())
+    }
+}
+
+impl<T> SliceExtension<T> for &[T] {
+    fn try_to_vec(self) -> AvifResult<Vec<T>>
+    where
+        T: Clone,
+    {
+        let mut vec: Vec<T> = create_vec_exact(self.len())?;
+        vec.extend_from_slice(self);
+        Ok(vec)
     }
 }
