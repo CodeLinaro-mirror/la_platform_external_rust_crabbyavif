@@ -1932,7 +1932,7 @@ impl Decoder {
                 }
                 Err(err) => return Err(err),
             };
-            payloads.push(data.to_vec());
+            payloads.push(data.try_to_vec()?);
         }
         let grid = &self.tile_info[decoding_item.usize()].grid;
         // If we are not doing incremental decode, all the cells must have been read.
