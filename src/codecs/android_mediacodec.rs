@@ -1211,7 +1211,7 @@ impl MediaCodec {
         let (input_to_output_tx, input_to_output_rx) = mpsc::channel::<ThreadMessage>();
         let (output_to_input_tx, output_to_input_rx) = mpsc::channel::<ThreadMessage>();
 
-        let payloads_copy: Vec<Vec<u8>> = payloads.to_vec();
+        let payloads_copy: Vec<Vec<u8>> = payloads.try_to_vec()?;
         let codec_config = self.config.unwrap_ref().codec_config.clone();
 
         let input_thread = {
