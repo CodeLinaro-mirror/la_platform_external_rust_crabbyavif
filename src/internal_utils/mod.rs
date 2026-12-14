@@ -393,3 +393,22 @@ impl<T: Clone> TryClone for Vec<T> {
         Ok(vec)
     }
 }
+
+// Same as [].to_vec() but returns an error if the allocation fails.
+#[allow(dead_code)]
+pub(crate) trait SliceExtension<T> {
+    fn try_to_vec(self) -> AvifResult<Vec<T>>
+    where
+        T: Clone;
+}
+
+impl<T> SliceExtension<T> for &[T] {
+    fn try_to_vec(self) -> AvifResult<Vec<T>>
+    where
+        T: Clone,
+    {
+        let mut vec: Vec<T> = create_vec_exact(self.len())?;
+        vec.extend_from_slice(self);
+        Ok(vec)
+    }
+}
